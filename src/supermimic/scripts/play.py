@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
+import json
 import torch
 import tyro
 from PIL import Image, ImageDraw, ImageFont
@@ -179,8 +180,13 @@ def _run_video(args: PlayArgs, files) -> None:
   if args.checkpoint is None:
     raise ValueError("--checkpoint is required for --agent trained.")
   device = torch.device(args.device)
-  checkpoint = torch.load(args.checkpoint, map_location=device)
-  cfg = SuperMimicCfg(**checkpoint["cfg"])
+  if Path(args.checkpoint).is_dir():
+    cfg = SuperMimicCfg(
+      **json.loads((Path(args.checkpoint) / "config.json").read_text())
+    )
+  else:
+    checkpoint = torch.load(args.checkpoint, map_location=device)
+    cfg = SuperMimicCfg(**checkpoint["cfg"])
   cfg.device = args.device
   env_cfg = _build_env_cfg(args, files, interactive=False)
   env = ManagerBasedRlEnv(env_cfg, device=args.device, render_mode="rgb_array")
@@ -373,8 +379,13 @@ def _run_viewer(args: PlayArgs, files) -> None:
   if args.agent == "trained":
     if args.checkpoint is None:
       raise ValueError("--checkpoint is required for --agent trained.")
-    checkpoint = torch.load(args.checkpoint, map_location=args.device)
-    cfg = SuperMimicCfg(**checkpoint["cfg"])
+    if Path(args.checkpoint).is_dir():
+      cfg = SuperMimicCfg(
+        **json.loads((Path(args.checkpoint) / "config.json").read_text())
+      )
+    else:
+      checkpoint = torch.load(args.checkpoint, map_location=args.device)
+      cfg = SuperMimicCfg(**checkpoint["cfg"])
     cfg.device = args.device
     trainer = SuperMimicTrainer(env, cfg, log_dir="/tmp/supermimic_play")
     trainer.load(args.checkpoint)

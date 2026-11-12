@@ -41,8 +41,13 @@ class EvalArgs:
 def main() -> None:
   args = tyro.cli(EvalArgs)
   configure_torch_backends()
-  checkpoint = torch.load(args.checkpoint, map_location=args.device)
-  cfg = SuperMimicCfg(**checkpoint["cfg"])
+  if Path(args.checkpoint).is_dir():
+    cfg = SuperMimicCfg(
+      **json.loads((Path(args.checkpoint) / "config.json").read_text())
+    )
+  else:
+    checkpoint = torch.load(args.checkpoint, map_location=args.device)
+    cfg = SuperMimicCfg(**checkpoint["cfg"])
   cfg.device = args.device
   files = find_motion_files(args.motion_dir, args.motion_files)
   num_clips = len(files)
