@@ -1,5 +1,7 @@
 """Official three-file checkpoint layout (``world_model.pt`` / ``actor.pt`` / ``critic.pt``)."""
 
+import types
+
 import torch
 
 from supermimic.algo import trainer as trainer_mod
@@ -50,6 +52,12 @@ def _trainer(tmp_path):
   trainer.representation = _representation()
   trainer.world_model = _world_model(trainer.representation)
   trainer.actor_critic = _actor_critic()
+  trainer.actor_obs_mode = "rep_state"
+  trainer.history_len = 1
+  trainer.action_scale = torch.ones(J)
+  trainer.action_offset = torch.zeros(J)
+  trainer.spec = types.SimpleNamespace(action_dim=J, num_joints=J)
+  trainer.cfg.export_onnx = False
   return trainer
 
 

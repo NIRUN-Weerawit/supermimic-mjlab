@@ -123,8 +123,12 @@ class SuperMimicPolicy:
     trainer.last_action = torch.where(
       reset[:, None], torch.zeros_like(trainer.last_action), trainer.last_action
     )
+    trainer.history = trainer.push_history(trainer.history, obs_t)
+    if bool(reset.any()):
+      ids = reset.nonzero(as_tuple=False).squeeze(-1)
+      trainer.history[ids] = obs_t[ids, None, :].expand_as(trainer.history[ids])
     goal = trainer.command.goal()[1]
-    action = self.actor.act(obs_t, goal)
+    action = self.actor.act(trainer.history, goal)
     trainer.last_action = action
     return action
 
@@ -220,8 +224,9 @@ def _run_video(args: PlayArgs, files) -> None:
     for step in range(args.video_length):
       frame_index = args.start_frame + step
       with torch.no_grad():
+        trainer.history = trainer.push_history(trainer.history, obs)
         goal = command.goal()[1]
-        action = actor.act(obs, goal)
+        action = actor.act(trainer.history, goal)
       _, _, terminated, truncated, _ = env.step(action)
       next_state = trainer.extractor.state()
       if trainer.actor_obs_mode == "proprio":
@@ -235,6 +240,12 @@ def _run_video(args: PlayArgs, files) -> None:
       )
       trainer.last_action = action
       obs = trainer.observation(next_state, sensor=trainer._env_sensor)
+      if bool((terminated | truncated).any()):
+        ids = (terminated | truncated).nonzero(as_tuple=False).squeeze(-1)
+        frame = trainer.observation(
+          next_state[ids], sensor=trainer._env_sensor[ids] if trainer._env_sensor is not None else None
+        )
+        trainer.history[ids] = frame[:, None, :].expand_as(trainer.history[ids])
       policy_frame = env.render()
       if policy_frame is None:
         raise RuntimeError("Environment did not return an RGB frame.")

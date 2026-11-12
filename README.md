@@ -119,6 +119,30 @@ Every algorithm hyperparameter is a `--sm.<field>` override; the full list is in
 [`algo/config.py`](src/supermimic/algo/config.py). The G1 defaults are in
 [`config/g1/rl_cfg.py`](src/supermimic/config/g1/rl_cfg.py).
 
+## Checkpoints and ONNX
+
+Every 1,000 steps the trainer overwrites `world_model.pt` / `actor.pt` /
+`critic.pt` (official layout) plus `policy.pt`, and refreshes the deployment
+artifacts.
+
+ONNX is exported for **proprio** actors only (`--sm.actor-obs-mode proprio`):
+the rep-state actor consumes privileged simulator state (root height, base-frame
+linear velocity) that the IMU and encoders cannot provide. The graph takes the
+term-major sensor history and the baked reference clip:
+
+```bash
+supermimic-export-onnx --checkpoint logs/<run> \
+    --motion-dir ~/motion_data/supermimic/g1_lafan1_40
+```
+
+It writes `policy.onnx` + `policy.json` (layout sidecar) next to the
+checkpoints and verifies the graph against torch with onnxruntime. To render a
+reference clip in the deploy playback format:
+
+```bash
+supermimic-export-motion --motion walk1_subject1.npz --out walk1_subject1.bin
+```
+
 ## Results
 
 Checkpoint at 22k iterations (LAFAN1 40-clip subset), evaluated deterministically on all 40

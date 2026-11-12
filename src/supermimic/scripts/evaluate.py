@@ -111,9 +111,10 @@ def main() -> None:
     context = trainer.extractor.context()
     obs = trainer.observation(state, sensor=trainer._env_sensor)
     
+    trainer.history = trainer.push_history(trainer.history, obs)
     goal = command.goal()[1]
     with torch.no_grad():
-      action = actor.act(obs, goal)
+      action = actor.act(trainer.history, goal)
     _, _, terminated, truncated, _ = env.step(action)
     next_state = trainer.extractor.state()
     reference = trainer.library.gather(command.clip_ids, command.time_steps, 1)
@@ -151,7 +152,9 @@ def main() -> None:
       new_state = trainer.extractor.state()[done_ids]
       new_context = trainer.extractor.context()[done_ids]
       new_obs = trainer.observation(new_state, sensor=trainer._env_sensor)
-      
+      trainer.history[done_ids] = new_obs[:, None, :].expand_as(
+        trainer.history[done_ids]
+      )
       trainer.last_action[done_ids] = 0.0
       ep_return[done_ids] = 0.0
       ep_steps[done_ids] = 0

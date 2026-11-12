@@ -140,7 +140,9 @@ class WorldModel(nn.Module):
 @dataclass
 class ActorCriticCfg:
   obs_dim: int = 68
-  """Actor observation: the 68-dim GenCoord state."""
+  """Actor observation width of one frame (68 rep-state, 93 proprio)."""
+  history: int = 1
+  """Observation frames stacked into the actor input."""
   goal_dim: int = 640
   """Actor goal: joint targets + anchor orientation (official ``actor_goal``)."""
   wm_goal_dim: int = 670
@@ -168,7 +170,7 @@ class ActorCritic(nn.Module):
     self.goal_norm = EmpiricalNorm(cfg.goal_dim)
     self.encoder = _mlp(cfg.goal_dim, cfg.encoder_hidden, cfg.latent_dim, cfg.activation)
     self.decoder = _mlp(
-      cfg.latent_dim + cfg.obs_dim,
+      cfg.latent_dim + cfg.history * cfg.obs_dim,
       cfg.decoder_hidden,
       cfg.action_dim,
       cfg.activation,
@@ -182,9 +184,12 @@ class ActorCritic(nn.Module):
     self.v_max = cfg.max_step_reward / max(1e-6, 1.0 - cfg.gamma)
 
   def act(self, obs: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
-    """``obs`` is the 68-dim GenCoord state ``(B, 68)``."""
+    """``obs`` is ``(B, history, obs_dim)``; a 2-D tensor means one frame."""
+    if obs.dim() == 2:
+      obs = obs[:, None, :]
     z = torch.tanh(self.encoder(self.goal_norm(goal)))
-    return self.decoder(torch.cat([z, self.obs_norm(obs)], dim=-1))
+    frames = self.obs_norm(obs).reshape(obs.shape[0], -1)
+    return self.decoder(torch.cat([z, frames], dim=-1))
 
   def value_raw(
     self, rep_state: torch.Tensor, goal: torch.Tensor, context: torch.Tensor
@@ -205,5 +210,7 @@ class ActorCritic(nn.Module):
 
   @torch.no_grad()
   def update_normalizers(self, obs: torch.Tensor, goal: torch.Tensor) -> None:
-    self.obs_norm.update(obs)
+    # One sample per step: the newest frame owns the statistics (official
+    # ``_update_actor_normalization`` resets from ``history[:, -1]``).
+    self.obs_norm.update(obs[:, -1] if obs.dim() == 3 else obs)
     self.goal_norm.update(goal)

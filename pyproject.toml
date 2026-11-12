@@ -43,6 +43,8 @@ dev = ["pytest>=8.0", "ruff>=0.6"]
 supermimic-train = "supermimic.scripts.train:main"
 supermimic-play = "supermimic.scripts.play:main"
 supermimic-evaluate = "supermimic.scripts.evaluate:main"
+supermimic-export-onnx = "supermimic.scripts.export_onnx:main"
+supermimic-export-motion = "supermimic.scripts.export_motion:main"
 supermimic-preprocess = "supermimic.scripts.preprocess:main"
 supermimic-preprocess-lafan1 = "supermimic.scripts.preprocess_lafan1:main"
 

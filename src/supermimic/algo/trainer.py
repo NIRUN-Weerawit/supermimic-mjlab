@@ -173,6 +173,7 @@ class SuperMimicTrainer:
     self.policy_mode = cfg.policy_mode
     self.gamma = cfg.gamma if cfg.policy_mode == "actor-critic" else cfg.bptt_gamma
     self.actor_obs_mode = cfg.actor_obs_mode
+    self.history_len = int(cfg.history_length)
     self.obs_dim = (
       self.representation.proprio_obs_dim(self.spec.action_dim)
       if self.actor_obs_mode == "proprio"
@@ -204,6 +205,12 @@ class SuperMimicTrainer:
         f"action scale has {action_scale.numel()} entries, expected "
         f"{self.spec.num_joints}"
       )
+    self.action_scale = action_scale.detach()
+    self.action_offset = torch.as_tensor(
+      env.action_manager.get_term("joint_pos").offset,
+      dtype=torch.float32,
+      device=self.device,
+    ).reshape(-1).detach()
     self.world_model = WorldModel(
       self.representation,
       WorldModelCfg(
@@ -220,6 +227,7 @@ class SuperMimicTrainer:
     self.actor_critic = ActorCritic(
       ActorCriticCfg(
         obs_dim=self.obs_dim,
+        history=self.history_len,
         goal_dim=self.actor_goal_dim,
         wm_goal_dim=self.wm_goal_dim,
         rep_state_dim=self.representation.rep_state_dim,
@@ -289,6 +297,9 @@ class SuperMimicTrainer:
     self.last_action = torch.zeros(
       env.num_envs, self.spec.action_dim, device=self.device
     )
+    self.history = torch.zeros(
+      env.num_envs, self.history_len, self.obs_dim, device=self.device
+    )
     self._env_sensor: torch.Tensor | None = None
     """Latest unnoised proprio sensor from the env (proprio mode only)."""
 
@@ -352,11 +363,68 @@ class SuperMimicTrainer:
       obs = self.representation.add_proprio_noise(obs, self.spec.action_dim)
     return obs
 
+  def push_history(
+    self, history: torch.Tensor, frame: torch.Tensor
+  ) -> torch.Tensor:
+    """Append one observation frame to the ``(B, H, D)`` ring."""
+    if self.history_len == 1:
+      return frame[:, None, :]
+    return torch.cat([history[:, 1:], frame[:, None, :]], dim=1)
+
+  def _history_from_buffer(
+    self,
+    env_ids: torch.Tensor,
+    positions: torch.Tensor,
+    prev_action: torch.Tensor,
+  ) -> torch.Tensor:
+    """Rebuild the ``H``-frame observation ring of a sampled start state.
+
+    Mirrors the official buffer-side history: each frame is the proprio sensor
+    synthesized from the buffered state/action pair (with the same uniform
+    noise as training), and frames past an episode boundary are replaced by the
+    first observation of the new episode.
+    """
+    n = self.history_len
+    rep0 = self.representation.represent(self.buffer.states[env_ids, positions])
+    if self.actor_obs_mode == "rep_state":
+      return rep0[:, None, :]
+    states, actions, dones = self.buffer.gather_states(
+      env_ids, positions, before=n
+    )
+    frames = []
+    for j in range(n):
+      rep_j = self.representation.represent(states[:, j + 1])
+      frames.append(
+        self.representation.add_proprio_noise(
+          self._sensor_from_rep(rep_j, actions[:, j]), self.spec.action_dim
+        )
+      )
+    history = torch.stack(frames, dim=1)
+    for k in range(n):
+      mask = dones[:, k]
+      if not bool(mask.any()):
+        continue
+      reset_rep = self.representation.represent(states[:, k + 1])
+      reset_frame = self.representation.add_proprio_noise(
+        self._sensor_from_rep(reset_rep, torch.zeros_like(actions[:, k])),
+        self.spec.action_dim,
+      )
+      history[:, : k + 1] = torch.where(
+        mask[:, None, None], reset_frame[:, None, :], history[:, : k + 1]
+      )
+    return history
+
   def initialize(self) -> None:
     obs = self.env.reset()
     self._env_sensor = (
       obs["proprio"] if self.actor_obs_mode == "proprio" and isinstance(obs, dict) else None
     )
+    frame = self.observation(
+      self.extractor.state(),
+      sensor=self._env_sensor,
+      noisy=False,
+    )
+    self.history[:] = frame[:, None, :].expand_as(self.history)
     self.episode_len.zero_()
     self.episode_return.zero_()
     self.episode_length.zero_()
@@ -389,21 +457,25 @@ class SuperMimicTrainer:
     for _ in range(steps):
       state = self.extractor.state()
       context = self.extractor.context()
-      obs = (
+      frame_obs = (
         self.observation(state, sensor=self._env_sensor, noisy=True)
         if self.actor_obs_mode == "proprio"
         else self.observation(state)
       )
+      self.history = self.push_history(self.history, frame_obs)
       wm_goal, actor_goal = self.command.goal()
-      self.actor_critic.update_normalizers(obs, actor_goal)
-      action = self.actor_critic.act(obs, actor_goal)
+      self.actor_critic.update_normalizers(self.history, actor_goal)
+      action = self.actor_critic.act(self.history, actor_goal)
       noise = torch.randn(
         action.shape, generator=self._rng, device=self.device, dtype=action.dtype
       )
       noisy_action = action + noise * self.cfg.action_noise
       # Official: the world-model normalizers see every collected step (the
-      # noised action that was actually executed).
-      self.world_model.update_normalizers(obs, noisy_action)
+      # noised action that was actually executed).  They consume the 68-dim rep
+      # state, not the actor observation.
+      self.world_model.update_normalizers(
+        self.representation.represent(state), noisy_action
+      )
       clip_ids = self.command.clip_ids.clone()
       time_steps = self.command.time_steps.clone()
       pre_frames = self.command.global_frame_index(clip_ids, time_steps)
@@ -412,6 +484,23 @@ class SuperMimicTrainer:
       next_obs, reward, terminated, truncated, extras = self.env.step(noisy_action)
       if self.actor_obs_mode == "proprio":
         self._env_sensor = next_obs["proprio"]
+      # auto_reset=True: these rows already restarted; rebuild their ring from
+      # the fresh observation instead of carrying the terminal frames over.
+      done_mask = (terminated | truncated)
+      if bool(done_mask.any()):
+        done_ids = done_mask.nonzero(as_tuple=False).squeeze(-1)
+        reset_frame = self.observation(
+          self.extractor.state()[done_ids],
+          sensor=(
+            self._env_sensor[done_ids]
+            if self.actor_obs_mode == "proprio" and self._env_sensor is not None
+            else None
+          ),
+          noisy=True,
+        )
+        self.history[done_ids] = reset_frame[:, None, :].expand_as(
+          self.history[done_ids]
+        )
       episode_extras = _episode_reward_extras(extras)
       if episode_extras:
         self._ep_extras.append(episode_extras)
@@ -596,6 +685,9 @@ class SuperMimicTrainer:
     starts["rep"] = self.representation.represent(starts["state"])
     starts["aux"] = self.representation.extract_aux_state(starts["state"])
     starts["obs"] = starts["rep"]
+    starts["history"] = self._history_from_buffer(
+      starts["env_ids"], starts["positions"], prev_action
+    )
     return starts
 
   def _goal_for(
@@ -665,6 +757,7 @@ class SuperMimicTrainer:
       "clip_ids": starts["clip_ids"],
       "time_steps": starts["time_steps"],
       "prev_action": starts["prev_action"],
+      "history": starts["history"],
     }
 
   def _policy_update_from(
@@ -702,13 +795,7 @@ class SuperMimicTrainer:
       prev_action = inputs["prev_action"][start_index:end_index]
       rep = self.representation.represent(state)
       aux = self.representation.extract_aux_state(state)
-      obs = (
-        self.representation.add_proprio_noise(
-          self._sensor_from_rep(rep, prev_action), self.spec.action_dim
-        )
-        if self.actor_obs_mode == "proprio"
-        else rep
-      )
+      history = inputs["history"][start_index:end_index]
 
       wm_goal, actor_goal = self._goal_for(clip_ids, time_steps, aux)
       chunk_rep: list[torch.Tensor] = [rep]
@@ -717,7 +804,7 @@ class SuperMimicTrainer:
       chunk_terms: list[torch.Tensor] = []
       times = time_steps
       for _t in range(cfg.horizon):
-        action = self._rollout_act(obs, actor_goal)
+        action = self._rollout_act(history, actor_goal)
         reference = _squeeze(self.library.gather(clip_ids, times, 1))
         next_aux, next_rep, reward, term_prob = self._imagine_step(
           aux, rep, action, prev_action, context, reference
@@ -730,13 +817,14 @@ class SuperMimicTrainer:
         chunk_goals.append((wm_goal, actor_goal))
         aux, rep = next_aux, next_rep
         prev_action = action
-        obs = (
+        next_frame = (
           self.representation.add_proprio_noise(
             self._sensor_from_rep(next_rep, action), self.spec.action_dim
           )
           if self.actor_obs_mode == "proprio"
           else next_rep
         )
+        history = self.push_history(history, next_frame)
 
       reward_sum = torch.zeros_like(chunk_rewards[0])
       survival = torch.ones_like(chunk_rewards[0])
@@ -1206,8 +1294,67 @@ class SuperMimicTrainer:
       {**stamp(), "critic": self.actor_critic.critic.state_dict()},
       self.log_dir / "critic.pt",
     )
+    torch.save(
+      {
+        **stamp(
+          {
+            "iteration": self.iteration,
+            "actor_obs_mode": self.actor_obs_mode,
+            "history_length": self.history_len,
+            "actor_goal_dim": self.actor_goal_dim,
+            "action_scale": self.action_scale.detach().cpu(),
+            "action_offset": self.action_offset.detach().cpu(),
+            "cfg": asdict(self.cfg),
+          }
+        ),
+        "encoder": self.actor_critic.encoder.state_dict(),
+        "decoder": self.actor_critic.decoder.state_dict(),
+        "obs_norm": self.actor_critic.obs_norm.state_dict(),
+        "goal_norm": self.actor_critic.goal_norm.state_dict(),
+      },
+      self.log_dir / "policy.pt",
+    )
+    self._export_onnx()
     print(f"[INFO] Saved checkpoints to {self.log_dir}", flush=True)
     return self.log_dir
+
+  def _export_onnx(self) -> None:
+    """Refresh ``policy.onnx`` next to the checkpoints (proprio actors only).
+
+    Official semantics: ``rep_state`` policies are privileged and are not
+    exported (``supermimic_runner.py:709-718``).  A failed export never aborts
+    training.
+    """
+    if not self.cfg.export_onnx:
+      return
+    if self.actor_obs_mode != "proprio":
+      print(
+        "[INFO] ONNX export skipped: actor_obs_mode='rep_state' consumes "
+        "privileged state and is not deployable.",
+        flush=True,
+      )
+      return
+    try:
+      from supermimic.runners.exporter import export_actor_as_onnx
+
+      export_actor_as_onnx(
+        self.actor_critic,
+        self.env,
+        self.library,
+        self.log_dir,
+        run_name=self.cfg.experiment_name,
+        actor_obs_mode=self.actor_obs_mode,
+        history=self.history_len,
+        obs_dim=self.representation.proprio_obs_dim(self.spec.action_dim),
+        goal_dim=self.actor_goal_dim,
+        action_dim=self.spec.action_dim,
+        num_joints=self.spec.num_joints,
+        verify=self.cfg.export_onnx_verify,
+        action_scale=self.action_scale,
+        action_offset=self.action_offset,
+      )
+    except Exception as error:  # noqa: BLE001 - export must never kill training
+      print(f"[WARN] ONNX export failed: {error}", flush=True)
 
   def load(self, path: str | Path) -> None:
     """Load a run directory (official three-file layout) or a legacy single file."""

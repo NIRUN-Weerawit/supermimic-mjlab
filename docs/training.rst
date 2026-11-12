@@ -133,6 +133,34 @@ The learned interfaces are the official GenCoord contract (schema v2):
 
 Every field of ``SuperMimicCfg`` can still be overridden with ``--sm.<field>``.
 
+Checkpoints and deployment artifacts
+-----------------------------------
+
+Every ``save_interval`` (1,000 simulator steps) the trainer overwrites one
+``world_model.pt`` / ``actor.pt`` / ``critic.pt`` (the official three-file
+layout) plus ``policy.pt`` (actor-only, with the iteration and config), and then
+refreshes the deployment artifacts:
+
+* ``policy.onnx`` — **proprio actors only**; ``rep_state`` policies consume
+  privileged simulator state (root height, base-frame linear velocity) and are
+  skipped with a log line, matching the official runner
+  (``supermimic_runner.py:709-718``);
+* ``policy.json`` — layout sidecar (term-major observation, goal block order,
+  action scale/offset, joint metadata).
+
+The graph mirrors the official motion policy::
+
+    (obs[term-major H x 93], time_step[1]) ->
+        (actions[29], joint_pos, joint_vel,
+         body_pos_w, body_quat_w, body_lin_vel_w, body_ang_vel_w)
+
+The reference clip is baked into the graph as lookup tables. Export runs on a CPU
+copy and never aborts training; the offline CLI re-exports any run directory and
+verifies the graph against torch with onnxruntime::
+
+    supermimic-export-onnx --checkpoint logs/<run> \
+        --motion-dir ~/motion_data/supermimic/g1_lafan1_40
+
 ``policy_chunk_size`` (default 4,096) is not a paper parameter: it splits the
 4,096 imagined rollouts into gradient-accumulation chunks so that the
 *effective* batch and gradient remain the paper's 4,096. After the FK

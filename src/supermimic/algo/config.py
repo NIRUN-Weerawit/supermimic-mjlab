@@ -44,8 +44,12 @@ class SuperMimicCfg:
   uniform noise (``representations.py:114,330-355``).
   """
   history_length: int = 1
-  """Actor sensor history.  ``>1`` needs the official frame-major ring, which
-  this port does not implement (``ValueError``)."""
+  """Actor sensor history frames.
+
+  ``rep_state`` actors always use one frame (the 68-dim state already carries
+  velocities); ``proprio`` actors roll an ``H``-frame ring, which is what the
+  paper (Table A.1, ``H = 10``) and the deployment graph expect.
+  """
 
   # Goal.
   goal_frames: int = 10
@@ -123,6 +127,10 @@ class SuperMimicCfg:
   """Capture the learner updates in a CUDA graph (official behaviour)."""
   compile: bool = False
   """Compile the differentiable-kinematics layer with ``torch.compile``."""
+  export_onnx: bool = True
+  """Refresh ``policy.onnx`` at every ``save()`` (proprio actors only)."""
+  export_onnx_verify: bool = False
+  """Run the onnxruntime round-trip check during training saves (slow)."""
   compile_world_model: bool = True
   """Compile the world-model rollout + loss (official always does, ``wm_learner.py:70-72``)."""
   extra: dict = field(default_factory=dict)
@@ -130,10 +138,12 @@ class SuperMimicCfg:
   def __post_init__(self) -> None:
     if self.replay_ratio <= 0:
       raise ValueError("replay_ratio must be positive")
-    if self.history_length != 1:
+    if self.history_length < 1:
+      raise ValueError("history_length must be >= 1")
+    if self.history_length > 1 and self.actor_obs_mode != "proprio":
       raise ValueError(
-        "history_length > 1 requires the official frame-major observation ring "
-        "(representations.py:123-138); this port only implements history_length=1"
+        "history_length > 1 requires actor_obs_mode='proprio': the rep_state "
+        "actor is single-frame by construction (official runner too)."
       )
     if self.termination_softness <= 0:
       raise ValueError("termination_softness must be positive")

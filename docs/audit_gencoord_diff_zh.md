@@ -15,7 +15,7 @@
 > | D6 auto_reset / 奖励来源 | ✅ 已改：`auto_reset=True`，buffer/RSI 用 env 侧奖励，解析奖励只用于想象；尾部奖励日志改读 `extras["Episode_Reward/*"]` |
 > | D9 compile / CUDA graph | ✅ 已改：想象步 `torch.compile`；策略更新用 `CapturedUpdate`（`algo/capture.py`，warmup 3 次后捕获、之后 replay），在本机 4090 上验证 `captured=True`，eager/捕获两条路径指标一致；优化器改为 capturable Adam + device lr |
 > | D11 观测组 / state 列序 | ⏸ 保留（内部布局，rep 接口相同） |
-> | D12 checkpoint 格式 | ⏸ 保留（三文件 vs 单文件，纯格式） |
+> | D12 checkpoint 格式 | ✅ 已对齐：三文件固定名 + 每 1000 步覆盖；另有 ``policy.pt`` 与（proprio 时）``policy.onnx``/``policy.json`` 同刻刷新 |
 > | **A1** `warmup_steps=64` | ✅ 已改为 0（官方首个训练轮在 buffer 满 8 帧时） |
 > | **A2** `TrainArgs.seed=0` | ✅ 已改为 None |
 > | **A4** Adam fused | ✅ 参数在 CUDA 上时启用 `fused=True`（官方 fused+capturable） |
