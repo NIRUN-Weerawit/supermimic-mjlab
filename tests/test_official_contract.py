@@ -309,9 +309,11 @@ def test_proprio_dim_and_noise_bounds():
 def test_history_length_above_one_is_rejected():
   from supermimic.algo.config import SuperMimicCfg
 
+  assert SuperMimicCfg().actor_obs_mode == "proprio"
+  # Multi-frame history is a proprio feature; the rep-state actor stays 1-frame.
+  assert SuperMimicCfg(history_length=2).history_length == 2
   with pytest.raises(ValueError):
-    SuperMimicCfg(history_length=2)
-  assert SuperMimicCfg().actor_obs_mode == "rep_state"
+    SuperMimicCfg(actor_obs_mode="rep_state", history_length=2)
 
 
 def test_reward_ceiling_is_derived_from_env_weights():

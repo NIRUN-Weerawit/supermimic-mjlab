@@ -116,6 +116,8 @@ def main() -> None:
     with torch.no_grad():
       action = actor.act(trainer.history, goal)
     _, _, terminated, truncated, _ = env.step(action)
+    if trainer.actor_obs_mode == "proprio":
+      trainer._env_sensor = env.get_observations()["proprio"]
     next_state = trainer.extractor.state()
     reference = trainer.library.gather(command.clip_ids, command.time_steps, 1)
     reward, _ = trainer.reward(

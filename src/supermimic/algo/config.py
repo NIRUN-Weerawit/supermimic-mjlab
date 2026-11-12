@@ -2,14 +2,14 @@
 
 Defaults follow the official implementation (``HybridRobotics/supermimic``,
 ``runners/supermimic_runner.py`` and ``learners/*``): GenCoord representation,
-the actor consumes the 68-dim rep state directly (single frame, no sensor
-noise), 10 goal frames at stride 5, analytic soft termination,
-Bryson-weighted world-model loss over 7 steps, Muon + Adam, per-step
-normalizer updates, constant learning rate and a 1e6-iteration budget.
+10 goal frames at stride 5, analytic soft termination, Bryson-weighted
+world-model loss over 7 steps, Muon + Adam, per-step normalizer updates,
+constant learning rate and a 1e6-iteration budget.
 
-The paper's deployable 93-dim noisy proprio observation and the ``paper``
-(equal-weight) loss variant have been removed: this package now has exactly one
-behaviour, the official one.
+The actor observation defaults to the deployable 93-dim noisy proprio sensor
+(``actor_obs_mode="proprio"``); the official's privileged ``rep_state`` variant
+stays selectable.  The ``paper`` (equal-weight) world-model loss variant is
+gone: one behaviour, the official one.
 """
 
 from __future__ import annotations
@@ -36,12 +36,17 @@ class SuperMimicCfg:
   warmup_steps: int = 0
   """Extra collect-only steps before the loop (official starts at ``wm_window`` steps)."""
   action_noise: float = 0.1
-  actor_obs_mode: Literal["rep_state", "proprio"] = "rep_state"
-  """Actor input (official ``SupermimicRunnerCfg.actor_obs``).
+  actor_obs_mode: Literal["rep_state", "proprio"] = "proprio"
+  """Actor input.
 
-  ``rep_state`` (official default): the 68-dim GenCoord state, single frame, no
-  sensor noise.  ``proprio``: the 93-dim sensor observation with per-term
-  uniform noise (``representations.py:114,330-355``).
+  ``proprio`` (default here): the 93-dim deployable sensor observation
+  ``[g_b, omega_b, q - q0, dq, a_{t-1}]`` with per-term uniform noise
+  (``representations.py:114,330-355``).  It is the only mode the ONNX exporter
+  accepts, because it can be assembled from the IMU and joint encoders.
+
+  ``rep_state``: the 68-dim GenCoord state, single frame, no sensor noise —
+  privileged simulator state (root height, base-frame linear velocity), the
+  official training default but not deployable.
   """
   history_length: int = 1
   """Actor sensor history frames.

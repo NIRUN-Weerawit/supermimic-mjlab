@@ -6,23 +6,23 @@
 
 ## 1. 契约（schema v2）
 
-| 量 | 对齐后 | 代码位置 | 测试 |
-|---|---|---|---|
-| full / aux / rep / pred | 71 / 7 / **68** / **35** | `algo/representation.py` | `test_representation_dims` |
-| 半隐式积分系数 | $c=(d+1)/(2d)=0.625$ | `GenCoordRepresentation.substep_coeff` | `test_semi_implicit_integration` |
-| WM 输入 | `rep(68)+a(29)+ξ(33)=130`，不含 goal | `algo/networks.py` | `test_world_model_shapes_and_bryson_loss` |
-| 每帧 goal / 窗口 | **67** / 10 帧 × **stride 5** | `mdp/features.py` | `test_goal_dims_and_layout` |
-| goal 总维 | actor **640** / critic **670** | `GoalFeatures.actor_dim/wm_dim` | 同上 |
-| actor 观测 | `rep_state` 68×1（默认）/ `proprio` 93×H | `cfg.actor_obs_mode` | `test_history_beyond_one_requires_proprio` |
-| critic | `rep+wm_goal+ξ=771`，**不归一化**，`clamp(max=10)` | `ActorCritic.value` | `test_critic_value_is_clamped` |
-| 终止 | `σ((max(|Δz|/0.25, |Δg_z|/0.8)−1)/0.05)` | `algo/reward.py` | `test_soft_termination_thresholds` |
-| WM 损失 | Bryson 分组 `(0.01,0.02,0.1,3.14)`，评 **7** 步 | `WorldModel.loss` | 同上 |
-| 归一化 | `x/(std+1e-2)`，eval no-op | `algo/empirical_norm.py` | `test_empirical_norm_eval_is_noop` |
-| ξ | `[friction, com(3), bias(29)]`，按 DR 范围归一 | `algo/state.py::SimContext` | `test_context_encoder_bias_...` |
-| 优化器 | Muon（隐藏层 Linear）+ Adam | `trainer.build_optimizers` | 覆盖于 smoke |
-| 调度 | 恒定 lr、1e6 迭代 | `config.py` / `rl_cfg.py` | `test_g1_rl_cfg_matches_official_defaults` |
-| RSI | explore 0.5 / focus(25) / keep 0.1，memory 256 | `algo/sampler.py` | `test_sampler.py` |
-| 窗口采样 | 严格不跨 episode | `algo/buffer.py` | `test_buffer.py` |
+| 量                      | 对齐后                                                        | 代码位置                                 | 测试                                         |
+| ----------------------- | ------------------------------------------------------------- | ---------------------------------------- | -------------------------------------------- |
+| full / aux / rep / pred | 71 / 7 / **68** / **35**                          | `algo/representation.py`               | `test_representation_dims`                 |
+| 半隐式积分系数          | $c=(d+1)/(2d)=0.625$                                        | `GenCoordRepresentation.substep_coeff` | `test_semi_implicit_integration`           |
+| WM 输入                 | `rep(68)+a(29)+ξ(33)=130`，不含 goal                       | `algo/networks.py`                     | `test_world_model_shapes_and_bryson_loss`  |
+| 每帧 goal / 窗口        | **67** / 10 帧 × **stride 5**                    | `mdp/features.py`                      | `test_goal_dims_and_layout`                |
+| goal 总维               | actor **640** / critic **670**                    | `GoalFeatures.actor_dim/wm_dim`        | 同上                                         |
+| actor 观测              | `rep_state` 68×1（默认）/ `proprio` 93×H                | `cfg.actor_obs_mode`                   | `test_history_beyond_one_requires_proprio` |
+| critic                  | `rep+wm_goal+ξ=771`，**不归一化**，`clamp(max=10)` | `ActorCritic.value`                    | `test_critic_value_is_clamped`             |
+| 终止                    | `σ((max(                                                     | Δz                                      | /0.25,                                       |
+| WM 损失                 | Bryson 分组 `(0.01,0.02,0.1,3.14)`，评 **7** 步       | `WorldModel.loss`                      | 同上                                         |
+| 归一化                  | `x/(std+1e-2)`，eval no-op                                  | `algo/empirical_norm.py`               | `test_empirical_norm_eval_is_noop`         |
+| ξ                      | `[friction, com(3), bias(29)]`，按 DR 范围归一              | `algo/state.py::SimContext`            | `test_context_encoder_bias_...`            |
+| 优化器                  | Muon（隐藏层 Linear）+ Adam                                   | `trainer.build_optimizers`             | 覆盖于 smoke                                 |
+| 调度                    | 恒定 lr、1e6 迭代                                             | `config.py` / `rl_cfg.py`            | `test_g1_rl_cfg_matches_official_defaults` |
+| RSI                     | explore 0.5 / focus(25) / keep 0.1，memory 256                | `algo/sampler.py`                      | `test_sampler.py`                          |
+| 窗口采样                | 严格不跨 episode                                              | `algo/buffer.py`                       | `test_buffer.py`                           |
 
 ## 2. 与论文的三处偏离（按官方实现）
 

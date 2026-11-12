@@ -117,10 +117,11 @@ The learned interfaces are the official GenCoord contract (schema v2):
   ``[z, g_b, v_b, w_b, qj, vj]`` plus the auxiliary 7-dimensional root pose,
   and predicts 35 acceleration-level deltas ``[dv_b, dw_b, dvj]`` which are
   integrated semi-implicitly with ``substep_coeff=(d+1)/(2d)``;
-* **actor observation** — the actor consumes the 68-dimensional GenCoord state
-  directly (one frame, no sensor noise).  The paper's 93-dimensional noisy
-  proprio observation and the ONNX/deployment stack have been removed; this
-  package now has exactly one behaviour, the official one;
+* **actor observation** — default ``proprio``: the 93-dimensional noisy sensor
+  vector ``[g_b, omega_b, q - q0, dq, a_{t-1}]`` over ``history_length`` frames
+  (the paper's Table A.1 uses 10); it is the only deployable/ONNX-exportable
+  mode.  ``rep_state`` (68-dim privileged simulator state) remains selectable
+  with ``--sm.actor-obs-mode rep_state``;
 * **goal** — 10 reference frames at **stride 5**, 67 numbers per frame
   (absolute ``qj``, ``vj``, root-relative anchor position, 6D anchor
   orientation); the actor sees the 640-dimensional version (no anchor
