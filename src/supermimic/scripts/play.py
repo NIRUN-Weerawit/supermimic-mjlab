@@ -100,6 +100,23 @@ def _select_clip(name: str, clip_names: list[str]) -> int:
   return clip_names.index(name)
 
 
+def switch_reference_clip(
+  command: MotionLibraryCommand,
+  env: ManagerBasedRlEnv,
+  clip_index: int,
+  start_frame: int = 0,
+) -> None:
+  """Teleport every env to ``(clip_index, start_frame)`` of the reference library.
+
+  Used by the Viser viewer's clip selector; ``reset_to_frame`` writes the
+  reference root/joint state into the simulator, so the policy and the ghost
+  both restart from the requested frame.
+  """
+  ids = torch.arange(env.num_envs, device=command.device)
+  command.reset_to_frame(ids, clip_index, max(0, int(start_frame)))
+  env.sim.forward()
+
+
 class SuperMimicPolicy:
   def __init__(self, trainer: SuperMimicTrainer) -> None:
     self.trainer = trainer
@@ -114,7 +131,7 @@ class SuperMimicPolicy:
     trainer = self.trainer
     env = trainer.env
     state = trainer.extractor.state()
-    obs_t = trainer.observation(state, sensor=trainer._env_sensor)
+    obs_t = trainer.observation(state)
     if self._first:
       reset = torch.ones(self.n, dtype=torch.bool, device=trainer.device)
       self._first = False
@@ -131,6 +148,11 @@ class SuperMimicPolicy:
     action = self.actor.act(trainer.history, goal)
     trainer.last_action = action
     return action
+
+  def reset(self) -> None:
+    """Drop the observation ring; the next call reseeds it from the new state."""
+    self._first = True
+    self.trainer.last_action.zero_()
 
 
 class ZeroPolicy:
@@ -208,7 +230,7 @@ def _run_video(args: PlayArgs, files) -> None:
   command.reset_to_frame(env_ids, clip_index, args.start_frame)
   env.sim.forward()
   state = trainer.extractor.state()
-  obs = trainer.observation(state, sensor=trainer._env_sensor)
+  obs = trainer.observation(state)
   trainer.last_action.zero_()
 
   reference_env = None
@@ -229,8 +251,6 @@ def _run_video(args: PlayArgs, files) -> None:
         action = actor.act(trainer.history, goal)
       _, _, terminated, truncated, _ = env.step(action)
       next_state = trainer.extractor.state()
-      if trainer.actor_obs_mode == "proprio":
-        trainer._env_sensor = env.get_observations()["proprio"]
       reference = trainer.library.gather(command.clip_ids, command.time_steps, 1)
       reward, terms = trainer.reward(
         next_state,
@@ -239,11 +259,11 @@ def _run_video(args: PlayArgs, files) -> None:
         {k: v[:, 0] for k, v in reference.items()},
       )
       trainer.last_action = action
-      obs = trainer.observation(next_state, sensor=trainer._env_sensor)
+      obs = trainer.observation(next_state)
       if bool((terminated | truncated).any()):
         ids = (terminated | truncated).nonzero(as_tuple=False).squeeze(-1)
         frame = trainer.observation(
-          next_state[ids], sensor=trainer._env_sensor[ids] if trainer._env_sensor is not None else None
+          next_state[ids]
         )
         trainer.history[ids] = frame[:, None, :].expand_as(trainer.history[ids])
       policy_frame = env.render()
@@ -314,6 +334,9 @@ class SuperMimicViserPlayViewer(ViserPlayViewer):
     self._reference_command: MotionLibraryCommand | None = None
     self._ghost_model = None
     self._reference_toggle = None
+    self._clip_dropdown = None
+    self._start_frame_input = None
+    self._pending_clip: tuple[int, int] | None = None
 
   def setup(self) -> None:
     super().setup()
@@ -326,6 +349,26 @@ class SuperMimicViserPlayViewer(ViserPlayViewer):
       self._reference_toggle = self._server.gui.add_checkbox(
         "Show reference ghost", True
       )
+      names = list(command.library.clip_names)
+      env_idx = int(self._scene.env_idx)
+      current = int(command.clip_ids[env_idx].item())
+      self._clip_dropdown = self._server.gui.add_dropdown(
+        "Reference clip",
+        options=names,
+        initial_value=names[current] if 0 <= current < len(names) else names[0],
+      )
+      self._start_frame_input = self._server.gui.add_number(
+        "Start frame", 0, min=0, step=1
+      )
+      apply_button = self._server.gui.add_button("Switch reference clip")
+
+      @apply_button.on_click
+      def _(_) -> None:
+        name = str(self._clip_dropdown.value)
+        if name not in names:
+          return
+        self._pending_clip = (names.index(name), int(self._start_frame_input.value))
+        self.request_reset()
 
   GHOST_RGB = (0.46, 0.75, 0.95)
 
@@ -376,6 +419,25 @@ class SuperMimicViserPlayViewer(ViserPlayViewer):
       alpha=0.45,
       label=f"reference_{self._scene.env_idx}",
     )
+
+  def reset_environment(self) -> None:
+    """Reset, then honour a pending reference-clip switch from the GUI."""
+    super().reset_environment()
+    if self._pending_clip is None:
+      return
+    clip_index, start_frame = self._pending_clip
+    self._pending_clip = None
+    command = self._reference_command
+    if command is None:
+      return
+    env = self.env.unwrapped
+    switch_reference_clip(command, env, clip_index, start_frame)
+    if env.num_envs > 0:
+      print(
+        f"[INFO] Reference clip -> {command.library.clip_names[clip_index]} "
+        f"(frame {start_frame})",
+        flush=True,
+      )
 
   def _queue_debug_visualizers(self) -> None:
     super()._queue_debug_visualizers()

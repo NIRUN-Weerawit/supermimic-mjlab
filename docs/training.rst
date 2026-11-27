@@ -47,10 +47,11 @@ Implemented:
 - deterministic evaluation and a Viser/video play script;
 - unit and smoke tests.
 
-Not implemented: the velocity-command interface, MaxCoord representation, the
-model-free PPO baseline, multi-GPU training, real-robot deployment (the
-ONNX/deploy stack was removed together with the proprio observation path), and
-the full 129,514-clip library as one managed dataset.
+Not implemented: the MaxCoord representation, the model-free PPO baseline,
+multi-GPU training, and the full 129,514-clip library as one managed dataset.
+The proprio actor is deployable: the ONNX exporter and the reference-clip
+playback format are included (see *Checkpoints and deployment artifacts*
+below).
 
 Installation
 ------------
@@ -99,17 +100,22 @@ The G1 defaults live in
 ``src/supermimic/config/g1/rl_cfg.py``
 (``unitree_g1_supermimic_cfg()``) and follow the **official implementation**
 (``HybridRobotics/supermimic``), which differs from Table A.5 in three places:
-4,096 environments, update-to-data ratio 0.4 (``num_steps_per_env=2.5``
-vectorized simulator steps per collect/fit/imagine round), a replay buffer of
-1,000 steps per environment, ``k=8``, 10 world-model batches of 2,048 windows,
-``H=32``, 4,096 imagined rollouts, **1,000,000 iterations at a constant
-learning rate**, and **Muon on the hidden Linear layers plus Adam** at 2e-4.
+4,096 environments, update-to-data ratio 0.4, a replay buffer of 1,000 steps per
+environment, ``k=8``, 10 world-model batches of 2,048 windows, ``H=32``, 4,096
+imagined rollouts, **1,000,000 simulator steps at a constant learning rate**, and
+**Muon on the hidden Linear layers plus Adam** at 2e-4.
 
-``num_steps_per_env=2.5`` is the number of vectorized simulator steps
-collected per update round (the reciprocal of the 0.4 update-to-data ratio),
-**not** the replay-buffer length.  The buffer is 1,000 steps per environment;
-the trainer accumulates the 0.5 fractional step, so it collects 2 and 3 steps
-alternately and averages 2.5.
+The loop follows the official runner (``supermimic_runner.py:663-731``): each
+iteration collects **one** vectorized simulator step and then fires a training
+round with probability
+
+.. math::
+
+   \text{ratio} = \frac{N}{n_b \cdot B \cdot H} \cdot r
+                = \frac{4096}{10 \cdot 2048 \cdot 8} \cdot 16 = 0.4,
+
+so ``--sm.num-iterations`` counts **simulator steps**, not update rounds
+(``replay_ratio=16`` plays the role of the paper's update-to-data ratio).
 
 The learned interfaces are the official GenCoord contract (schema v2):
 
@@ -118,10 +124,11 @@ The learned interfaces are the official GenCoord contract (schema v2):
   and predicts 35 acceleration-level deltas ``[dv_b, dw_b, dvj]`` which are
   integrated semi-implicitly with ``substep_coeff=(d+1)/(2d)``;
 * **actor observation** — default ``proprio``: the 93-dimensional noisy sensor
-  vector ``[g_b, omega_b, q - q0, dq, a_{t-1}]`` over ``history_length`` frames
-  (the paper's Table A.1 uses 10); it is the only deployable/ONNX-exportable
-  mode.  ``rep_state`` (68-dim privileged simulator state) remains selectable
-  with ``--sm.actor-obs-mode rep_state``;
+  vector ``[g_b, omega_b, q - q0, dq, a_{t-1}]`` over ``history_length`` frames,
+  default ``10`` as in the paper (Table A.1); it is the only
+  deployable/ONNX-exportable mode.  ``rep_state`` (68-dim privileged simulator
+  state, single frame) remains selectable with
+  ``--sm.actor-obs-mode rep_state --sm.history-length 1``;
 * **goal** — 10 reference frames at **stride 5**, 67 numbers per frame
   (absolute ``qj``, ``vj``, root-relative anchor position, 6D anchor
   orientation); the actor sees the 640-dimensional version (no anchor
@@ -146,18 +153,27 @@ refreshes the deployment artifacts:
   privileged simulator state (root height, base-frame linear velocity) and are
   skipped with a log line, matching the official runner
   (``supermimic_runner.py:709-718``);
-* ``policy.json`` — layout sidecar (term-major observation, goal block order,
+* ``policy.json`` — layout sidecar (frame-major observation, goal block order,
   action scale/offset, joint metadata).
 
-The graph mirrors the official motion policy::
+The graph is the **policy alone** — no reference motion is baked into it::
 
-    (obs[term-major H x 93], time_step[1]) ->
-        (actions[29], joint_pos, joint_vel,
-         body_pos_w, body_quat_w, body_lin_vel_w, body_ang_vel_w)
+    input : obs [1, H*93 + 640]   (frame-major sensor history + goal)
+    output: actions [1, 29]       (q_target - q0; scale/offset live in policy.json)
 
-The reference clip is baked into the graph as lookup tables. Export runs on a CPU
-copy and never aborts training; the offline CLI re-exports any run directory and
-verifies the graph against torch with onnxruntime::
+The history is **frame-major** — ``[f_0(93), ..., f_{H-1}(93)]`` with
+``f = [g_b, omega_b, q-q0, dq, a_{t-1}]`` — so the deployment adapter stacks
+frames in time order and the graph needs no reordering.  (The C++ adapter keeps
+an ``obs_history_layout`` switch: ``frame`` for this contract, ``term`` for
+graphs exported before the change, such as the bundled
+``g1_supermimic_h10.onnx``.)  Observation and goal normalizers and the encoder's
+``tanh`` are constants inside the graph.  Reference clips are exported separately in the deploy playback
+format (71 floats/frame)::
+
+    supermimic-export-motion --motion walk1_subject1.npz --out walk1_subject1.bin
+
+Export runs on a CPU copy and never aborts training; the offline CLI re-exports
+any run directory and verifies the graph against torch with onnxruntime::
 
     supermimic-export-onnx --checkpoint logs/<run> \
         --motion-dir ~/motion_data/supermimic/g1_lafan1_40
@@ -321,6 +337,5 @@ Tests
 
 .. code-block:: bash
 
-   pytest tests/test_supermimic_kinematics.py tests/test_supermimic_buffer.py
-   pytest tests/test_supermimic_networks.py tests/test_supermimic_config.py
-   pytest tests/test_supermimic_smoke.py -m slow
+   pytest -q                       # unit tests (CPU)
+   pytest -q tests/test_smoke.py   # end-to-end smoke test (needs GPU)

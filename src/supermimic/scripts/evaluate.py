@@ -109,15 +109,14 @@ def main() -> None:
   for _ in range(args.max_steps):
     state = trainer.extractor.state()
     context = trainer.extractor.context()
-    obs = trainer.observation(state, sensor=trainer._env_sensor)
+    obs = trainer.observation(state)  # proprio sensor is synthesized from state
     
     trainer.history = trainer.push_history(trainer.history, obs)
+
     goal = command.goal()[1]
     with torch.no_grad():
       action = actor.act(trainer.history, goal)
     _, _, terminated, truncated, _ = env.step(action)
-    if trainer.actor_obs_mode == "proprio":
-      trainer._env_sensor = env.get_observations()["proprio"]
     next_state = trainer.extractor.state()
     reference = trainer.library.gather(command.clip_ids, command.time_steps, 1)
     reward, _ = trainer.reward(
@@ -153,7 +152,7 @@ def main() -> None:
       env.reset(env_ids=done_ids)
       new_state = trainer.extractor.state()[done_ids]
       new_context = trainer.extractor.context()[done_ids]
-      new_obs = trainer.observation(new_state, sensor=trainer._env_sensor)
+      new_obs = trainer.observation(new_state)
       trainer.history[done_ids] = new_obs[:, None, :].expand_as(
         trainer.history[done_ids]
       )
@@ -165,6 +164,20 @@ def main() -> None:
       ep_error_rot[done_ids] = 0.0
       if len(seen_clips) >= num_clips:
         break
+
+  # Rollouts still running at the horizon count as successes (the policy did
+  # not terminate), otherwise a policy that never falls reports episodes: 0.
+  for env_id in range(n):
+    clip_id = int(command.clip_ids[env_id].item())
+    if clip_id in seen_clips:
+      continue
+    seen_clips.add(clip_id)
+    steps = max(1, int(ep_steps[env_id].item()))
+    completed_returns.append(float(ep_return[env_id].item()))
+    completed_steps.append(steps)
+    completed_failed.append(bool(ep_failed[env_id].item()))
+    completed_error_pos.append(float(ep_error_pos[env_id].item()) / steps)
+    completed_error_rot.append(float(ep_error_rot[env_id].item()) / steps)
 
   summaries = summarize(
     completed_returns,

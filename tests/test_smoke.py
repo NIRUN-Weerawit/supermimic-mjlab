@@ -91,6 +91,17 @@ def test_training_smoke(tmp_path):
     trainer.train()
     path = trainer.save()
     assert path.exists()
+    # Viser clip selector helper: switching must move every env to that frame.
+    from supermimic.scripts.play import switch_reference_clip
+
+    trainer.command.record_step  # sanity: command term is live
+    switch_reference_clip(trainer.command, env, clip_index=0, start_frame=3)
+    assert torch.equal(
+      trainer.command.clip_ids, torch.zeros_like(trainer.command.clip_ids)
+    )
+    assert torch.equal(
+      trainer.command.time_steps, torch.full_like(trainer.command.time_steps, 3)
+    )
   finally:
     trainer.close()
     env.close()

@@ -6,21 +6,20 @@ base-frame linear velocity), which is not observable from the IMU and joint
 encoders alone.  The official runner enforces the same rule
 (``supermimic_runner.py:709-718``).
 
-Graph contract (matches the official motion policy)::
+Graph contract (pure policy, no baked motion)::
 
-    inputs:  obs        (1, H * (3J + 6))   term-major sensor history
-             time_step  (1, 1)              int64 index into the baked clip
-    outputs: actions    (1, A)
-             joint_pos (1, J)  joint_vel (1, J)
-             body_pos_w (1, B, 3)  body_quat_w (1, B, 4)
-             body_lin_vel_w (1, B, 3)  body_ang_vel_w (1, B, 3)
+    input:  policy_input  (1, H * (3J + 6) + goal_dim)
+            = [term-major sensor history | goal]
+    output: actions       (1, A)
 
-``obs`` is term-major, the layout mjlab's deployment adapter assembles:
-``[term_0(t0..t_{H-1}), term_1(t0..t_{H-1}), ...]``.  The graph converts it to
-the frame-major window the decoder consumes.  Observation/goal normalizers and
-the encoder's ``tanh`` are baked in; the reference clip is baked as buffers and
-indexed by ``time_step`` (clamped to the last frame), exactly like the official
-``_MotionDeployWrapper``.
+The observation part is **frame-major**, the same window the actor was trained
+on: ``[f_0(93), f_1(93), ..., f_{H-1}(93)]`` with
+``f = [g_b(3), omega_b(3), q-q0(J), dq(J), a_{t-1}(J)]``.  No reordering happens
+inside the graph, so the deployment adapter has to stack frames in time order.
+Observation/goal normalizers and the encoder's ``tanh`` are baked in.  Reference trajectories are
+*not* embedded: export them separately with ``supermimic-export-motion`` and let
+the deploy compute ``obs``/``goal`` from the clip.  (The official bakes the clip
+into the motion graph and therefore skips export above 15k frames.)
 """
 
 from __future__ import annotations
@@ -48,20 +47,6 @@ PROPRIO_TERM_NAMES = ("projected_gravity", "base_ang_vel", "joint_pos", "joint_v
 
 def proprio_term_widths(num_joints: int) -> list[int]:
   return [3, 3, num_joints, num_joints, num_joints]
-
-
-def term_major_to_temporal(
-  history: torch.Tensor, term_widths: list[int], history_length: int
-) -> torch.Tensor:
-  """``[term_major]`` → ``[frame_0, ..., frame_{H-1}]``.
-
-  Mirrors the official ``term_major_to_temporal`` (``representations.py``): the
-  deployment side stacks each sensor term across the history, while the actor
-  was trained on frame-major windows.
-  """
-  chunks = torch.split(history, [w * history_length for w in term_widths], dim=-1)
-  per_term = [chunk.reshape(chunk.shape[0], history_length, -1) for chunk in chunks]
-  return torch.cat(per_term, dim=-1)  # (B, H, frame_dim)
 
 
 @dataclass(frozen=True)
@@ -93,49 +78,17 @@ class _ActorSliceOnnx(nn.Module):
     self.hist_size = spec.history * spec.obs_dim
 
   def forward(self, x: torch.Tensor) -> torch.Tensor:
-    history = term_major_to_temporal(
-      x[..., : self.hist_size], self.spec.term_widths, self.spec.history
-    )
+    # Frame-major history: [frame_0(93), frame_1(93), ..., frame_{H-1}(93)].
+    frames = x[..., : self.hist_size].reshape(-1, self.spec.history, self.spec.obs_dim)
     goal = x[..., self.hist_size :]
     z = torch.tanh(self.encoder(self.goal_norm(goal)))
-    frames = self.obs_norm(history).reshape(history.shape[0], -1)
-    return self.decoder(torch.cat([z, frames], dim=-1))
-
-
-class _MotionDeployWrapper(nn.Module):
-  """Actor slice + the reference clip baked as lookup tables."""
-
-  def __init__(
-    self, actor: ActorCritic, library: "MotionLibrary", spec: ExportSpec
-  ) -> None:
-    super().__init__()
-    self.policy = _ActorSliceOnnx(actor, spec)
-    self.obs_input_size = spec.input_dim
-    self.register_buffer("_joint_pos", library.joint_pos.detach().cpu().float())
-    self.register_buffer("_joint_vel", library.joint_vel.detach().cpu().float())
-    self.register_buffer("_body_pos", library.body_pos.detach().cpu().float())
-    self.register_buffer("_body_quat", library.body_quat.detach().cpu().float())
-    self.register_buffer("_body_lin_vel", library.body_lin_vel.detach().cpu().float())
-    self.register_buffer("_body_ang_vel", library.body_ang_vel.detach().cpu().float())
-    self.frames = int(self._joint_pos.shape[0])
-
-  def forward(self, obs: torch.Tensor, time_step: torch.Tensor):
-    t = torch.clamp(time_step.long().reshape(-1), max=self.frames - 1)
-    return (
-      self.policy(obs),
-      self._joint_pos[t],
-      self._joint_vel[t],
-      self._body_pos[t],
-      self._body_quat[t],
-      self._body_lin_vel[t],
-      self._body_ang_vel[t],
-    )
+    flat = self.obs_norm(frames).reshape(frames.shape[0], -1)
+    return self.decoder(torch.cat([z, flat], dim=-1))
 
 
 def export_actor_as_onnx(
   actor: ActorCritic,
-  env: "ManagerBasedRlEnv",
-  library: "MotionLibrary",
+  env: "ManagerBasedRlEnv | None",
   path: str | Path,
   *,
   run_name: str,
@@ -151,7 +104,7 @@ def export_actor_as_onnx(
   action_scale: torch.Tensor | None = None,
   action_offset: torch.Tensor | None = None,
 ) -> Path:
-  """Write ``policy.onnx`` + ``policy.json``; proprio actors only."""
+  """Write the pure ``policy.onnx`` + ``policy.json`` (proprio actors only)."""
   if actor_obs_mode != "proprio":
     raise ValueError(
       "ONNX export is only available for actor_obs_mode='proprio': the "
@@ -168,39 +121,28 @@ def export_actor_as_onnx(
     num_joints=num_joints,
     term_widths=proprio_term_widths(num_joints),
   )
-  wrapper = _MotionDeployWrapper(copy.deepcopy(actor).cpu().eval(), library, spec)
-  sample = (
-    torch.zeros(1, spec.input_dim),
-    torch.zeros(1, 1, dtype=torch.long),
-  )
+  module = _ActorSliceOnnx(copy.deepcopy(actor).cpu().eval(), spec)
   onnx_path = out_dir / filename
   torch.onnx.export(
-    wrapper,
-    sample,
+    module,
+    (torch.zeros(1, spec.input_dim),),
     str(onnx_path),
     export_params=True,
     opset_version=opset,
-    input_names=["obs", "time_step"],
-    output_names=[
-      "actions",
-      "joint_pos",
-      "joint_vel",
-      "body_pos_w",
-      "body_quat_w",
-      "body_lin_vel_w",
-      "body_ang_vel_w",
-    ],
+    input_names=["obs"],
+    output_names=["actions"],
     dynamic_axes={},
     dynamo=False,
   )
 
-  metadata = _base_metadata(env, run_name)
+  metadata = _base_metadata(env, run_name, history)
   observation_names = list(metadata.get("observation_names", []))
+  history_lengths = list(metadata.get("observation_history_lengths", []))
   goal_names = ["goal"]
   metadata["observation_names"] = observation_names + goal_names
-  metadata["observation_history_lengths"] = [history] * len(observation_names) + [1] * len(
-    goal_names
-  )
+  # Per-term history: the five proprio terms roll H frames, the reference
+  # goal terms (command, anchor orientation) are single-frame.
+  metadata["observation_history_lengths"] = history_lengths + [1] * len(goal_names)
   metadata["actor_obs_mode"] = actor_obs_mode
   metadata["history_length"] = history
   metadata["obs_layout"] = {
@@ -214,44 +156,65 @@ def export_actor_as_onnx(
     "onnx": onnx_path.name,
     "input": {
       "obs": {
-        "dim": spec.input_dim - spec.goal_dim,
-        "layout": "term-major",
-        "terms": dict(zip(PROPRIO_TERM_NAMES, spec.term_widths)),
-        "history": history,
-        "frame_dim": spec.obs_dim,
-      },
-      "goal": {"dim": spec.goal_dim, "frames": 10, "stride": 5},
-      "time_step": {"dim": 1, "clamp": "time_step_total - 1"},
+        "dim": spec.input_dim,
+        "history": {
+          "dim": history * obs_dim,
+          "layout": "frame-major",
+          "frames": history,
+          "frame_dim": obs_dim,
+          "frame_terms": dict(zip(PROPRIO_TERM_NAMES, spec.term_widths)),
+        },
+        "goal": {"dim": goal_dim, "frames": 10, "stride": 5},
+      }
     },
-    "output": {
-      "actions": spec.action_dim,
-      "reference_frames": "joint_pos, joint_vel, body_pos_w, body_quat_w, body_lin_vel_w, body_ang_vel_w",
-    },
+    "output": {"actions": action_dim},
     "action": {"scale": scale, "offset": offset},
-    "deploy": "requires_base_state_estimate: false (proprio observation)",
+    "reference": "export clips with supermimic-export-motion; the deploy computes obs/goal from them",
     "metadata": metadata,
   }
   (out_dir / "policy.json").write_text(json.dumps(sidecar, indent=2))
 
   if verify:
-    verify_onnx(onnx_path, wrapper, spec)
+    verify_onnx(onnx_path, module, spec)
   return onnx_path
 
 
-def _base_metadata(env: "ManagerBasedRlEnv", run_name: str) -> dict:
-  """mjlab deployment metadata plus the tracking anchor/body names.
+def _base_metadata(
+  env: "ManagerBasedRlEnv | None", run_name: str, history: int
+) -> dict:
+  """Official-style deployment metadata.
 
-  Export must work without a live env (offline CLI tests), so every lookup is
-  best-effort.
+  ``mjlab.rl.exporter_utils.get_base_metadata`` keys off an observation group
+  named ``"actor"``; this port registers ``"proprio"``/``"goal"`` groups, so the
+  same fields are assembled here instead.  Every lookup is best-effort so the
+  exporter also works without a live env (offline CLI tests).
   """
-  metadata: dict = {"run_path": run_name}
+  metadata: dict = {
+    "run_path": run_name,
+    "observation_names": [
+      "projected_gravity",
+      "base_ang_vel",
+      "joint_pos",
+      "joint_vel",
+      "actions",
+      "command",
+      "motion_anchor_ori_b",
+    ],
+    "observation_history_lengths": [history] * 5 + [1, 1],
+  }
+  if env is None:
+    return metadata
   try:
-    from mjlab.rl.exporter_utils import get_base_metadata
-
-    metadata = get_base_metadata(env, run_name)
-  except Exception:  # pragma: no cover - mjlab without the RL extras
-    pass
-  try:
+    robot = env.scene["robot"]
+    joint_action = env.action_manager.get_term("joint_pos")
+    metadata["joint_names"] = list(robot.joint_names)
+    metadata["default_joint_pos"] = (
+      robot.data.default_joint_pos[0].detach().cpu().tolist()
+    )
+    scale = joint_action._scale
+    metadata["action_scale"] = (
+      scale[0].detach().cpu().tolist() if isinstance(scale, torch.Tensor) else scale
+    )
     command = env.command_manager.get_term("motion")
     metadata["anchor_body_name"] = command.cfg.anchor_body_name
     metadata["body_names"] = list(command.cfg.body_names)
@@ -288,12 +251,10 @@ def verify_onnx(
   worst = 0.0
   for _ in range(samples):
     obs = torch.randn(1, spec.input_dim)
-    time_step = torch.randint(0, 10_000, (1, 1))
     with torch.no_grad():
-      expected = wrapper(obs, time_step)
-    outputs = session.run(None, {"obs": obs.numpy(), "time_step": time_step.numpy()})
-    for ref, out in zip(expected, outputs):
-      worst = max(worst, float(torch.max(torch.abs(ref - torch.from_numpy(out)))))
+      expected = wrapper(obs)
+    outputs = session.run(None, {"obs": obs.numpy()})
+    worst = max(worst, float(torch.max(torch.abs(expected - torch.from_numpy(outputs[0])))))
     if worst > tol:
       raise RuntimeError(f"ONNX mismatch: max|Δ|={worst:.3e} > {tol:.1e}")
   return worst

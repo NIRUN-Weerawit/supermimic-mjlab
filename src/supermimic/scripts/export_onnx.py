@@ -61,6 +61,7 @@ def main() -> None:
 
   configure_torch_backends()
   path = Path(args.checkpoint)
+  default_out = path if path.is_dir() else path.parent
   if path.is_dir():
     cfg = SuperMimicCfg(**json.loads((path / "config.json").read_text()))
   else:
@@ -77,14 +78,13 @@ def main() -> None:
   env_cfg = unitree_g1_supermimic_env_cfg(files, num_envs=1, play=True)
   env = ManagerBasedRlEnv(env_cfg, device=args.device)
   cfg.device = args.device
-  trainer = SuperMimicTrainer(env, cfg, log_dir=str(args.output_dir or path.parent))
+  trainer = SuperMimicTrainer(env, cfg, log_dir=str(args.output_dir or default_out))
   trainer.load(path)
   trainer.actor_critic.eval()
-  out_dir = Path(args.output_dir) if args.output_dir else path.parent
+  out_dir = Path(args.output_dir) if args.output_dir else default_out
   onnx_path = export_actor_as_onnx(
     trainer.actor_critic,
     env,
-    trainer.library,
     out_dir,
     run_name=cfg.experiment_name,
     actor_obs_mode=trainer.actor_obs_mode,

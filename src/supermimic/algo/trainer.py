@@ -1340,7 +1340,6 @@ class SuperMimicTrainer:
       export_actor_as_onnx(
         self.actor_critic,
         self.env,
-        self.library,
         self.log_dir,
         run_name=self.cfg.experiment_name,
         actor_obs_mode=self.actor_obs_mode,

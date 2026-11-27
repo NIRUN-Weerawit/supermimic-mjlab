@@ -48,12 +48,12 @@ class SuperMimicCfg:
   privileged simulator state (root height, base-frame linear velocity), the
   official training default but not deployable.
   """
-  history_length: int = 1
-  """Actor sensor history frames.
+  history_length: int = 10
+  """Actor sensor history frames (paper Table A.1 uses ``H = 10``).
 
-  ``rep_state`` actors always use one frame (the 68-dim state already carries
-  velocities); ``proprio`` actors roll an ``H``-frame ring, which is what the
-  paper (Table A.1, ``H = 10``) and the deployment graph expect.
+  ``proprio`` actors roll an ``H``-frame ring; ``rep_state`` actors always use a
+  single frame (the 68-dim state already carries velocities), so selecting
+  ``rep_state`` there requires ``history_length=1``.
   """
 
   # Goal.
