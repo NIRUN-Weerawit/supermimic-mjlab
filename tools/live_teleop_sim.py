@@ -13,6 +13,12 @@ terminations are replaced by fall checks (pelvis height, tilt) that reset the
 robot to standing.  Before the first frame arrives the robot is asked to
 stand; on the first frame the operator's heading is aligned to the robot's.
 
+A translucent ghost shows the live reference at the robot's position:
+``--ghost target`` (default) is the frame the policy is tracking right now,
+``--ghost operator`` the newest streamed frame (they differ for a delayed
+lookahead window).  The ghost's pelvis sits over the robot's, its lower foot
+on the robot's floor level; heading comes from the aligned stream.
+
 The goal window follows the checkpoint: a ``goal_mode="causal"`` policy gets
 frames t-45..t; a lookahead policy gets its window ``--delay-steps`` behind
 the newest frame (45 = full window, 0.9 s behind the operator; 0 = no added
@@ -32,6 +38,7 @@ Examples::
 
 from __future__ import annotations
 
+import copy
 import json
 import tempfile
 import time
@@ -39,6 +46,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import mujoco
 import numpy as np
 import torch
 import tyro
@@ -55,7 +63,7 @@ from supermimic.algo.config import SuperMimicCfg
 from supermimic.algo.trainer import SuperMimicTrainer
 from supermimic.config.g1.env_cfgs import unitree_g1_supermimic_env_cfg
 from supermimic.mdp.commands import MotionLibraryCommandCfg
-from supermimic.realtime.goal import GoalWindowCfg
+from supermimic.realtime.goal import GoalWindowCfg, quat_yaw
 from supermimic.realtime.live import (
   FrameSource,
   LiveReference,
@@ -96,6 +104,10 @@ class Args:
   device: str = "cuda:0"
   report: str | None = None
   """Optional JSON summary path."""
+  ghost: Literal["target", "operator", "off"] = "target"
+  """Reference ghost: the tracked window slot, the newest frame, or none."""
+  ghost_offset: float = 0.0
+  """Shift the ghost this many metres to the robot's left (0 = overlaid)."""
   trace: str | None = None
   """Optional ``.npz`` with per-step time, robot joints and target joints."""
 
@@ -147,6 +159,8 @@ def build_env(args: Args, clip: Path, render: bool) -> ManagerBasedRlEnv:
       },
     )
   }
+  # Training rewards are never read here and cost ~25 ms per step.
+  env_cfg.rewards = {}
   # The command tracks the standing clip, so its tracking terminations would
   # fire on any live motion; reset on falls only.
   env_cfg.terminations = {
@@ -269,6 +283,68 @@ class LivePolicy:
     )
 
 
+class LiveGhost:
+  """Draw the live reference as a translucent robot (an env "visualizer").
+
+  Registered in ``env.manager_visualizers``, so the native viewer, Viser and
+  ``env.render()`` (video) all draw it through ``update_visualizers``.
+  """
+
+  COLOR = (0.35, 0.65, 1.0, 0.45)
+  FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
+
+  def __init__(
+    self, env, live: LiveReference, slot: int, lateral_offset: float = 0.0
+  ) -> None:
+    self.env = env
+    self.live = live
+    self.slot = slot
+    self.lateral_offset = lateral_offset
+    self.robot = env.scene["robot"]
+    model = copy.deepcopy(env.sim.mj_model)
+    for g in range(model.ngeom):
+      if model.geom_contype[g] != 0 or model.geom_conaffinity[g] != 0:
+        model.geom_rgba[g, 3] = 0.0  # hide collision geoms
+      else:
+        model.geom_rgba[g] = self.COLOR
+    self.model = model
+    self._data = mujoco.MjData(model)
+    idx = self.robot.indexing
+    self._free = idx.free_joint_q_adr.cpu().numpy()
+    self._joints = idx.joint_q_adr.cpu().numpy()
+    self._feet_robot = [self.robot.body_names.index(name) for name in self.FEET]
+    # Scene bodies are entity-prefixed; map through the global body ids.
+    body_ids = idx.body_ids.cpu().numpy()
+    self._feet_mj = [int(body_ids[i]) for i in self._feet_robot]
+
+  def qpos(self) -> np.ndarray | None:
+    if not self.live.engaged or len(self.live.buffer) == 0:
+      return None
+    window = self.live.buffer.window()
+    q = window["joint_pos"][self.slot]
+    quat = window["anchor_quat_w"][self.slot]
+    data = self.robot.data
+    root = data.root_link_pos_w[0].cpu().numpy().copy()
+    yaw = quat_yaw(data.root_link_quat_w[0].cpu().numpy())
+    root[:2] += self.lateral_offset * np.array([-np.sin(yaw), np.cos(yaw)])
+    floor = float(data.body_link_pos_w[0, self._feet_robot, 2].min())
+
+    qpos = np.zeros(self.model.nq)
+    qpos[self._free[0:3]] = root
+    qpos[self._free[3:7]] = quat
+    qpos[self._joints] = q
+    # Drop the ghost so its lower foot is level with the robot's.
+    self._data.qpos[:] = qpos
+    mujoco.mj_kinematics(self.model, self._data)
+    qpos[self._free[2]] += floor - float(self._data.xpos[self._feet_mj, 2].min())
+    return qpos
+
+  def debug_vis(self, visualizer) -> None:
+    qpos = self.qpos()
+    if qpos is not None:
+      visualizer.add_ghost_mesh(qpos, model=self.model, label="live_reference")
+
+
 def main() -> None:
   args = tyro.cli(Args)
   configure_torch_backends()
@@ -312,6 +388,11 @@ def main() -> None:
       retargeter=rt,
     )
     policy = LivePolicy(trainer, live, source)
+    if args.ghost != "off":
+      slot = policy.current_slot if args.ghost == "target" else -1
+      env.manager_visualizers["live_ghost"] = LiveGhost(
+        env, live, slot, args.ghost_offset
+      )
 
     try:
       if viewer == "video":
@@ -350,15 +431,26 @@ def run_video(args: Args, env, policy: LivePolicy, source: FrameSource) -> None:
   else:
     raise SystemExit("--video-seconds is required for this source.")
   steps = round(seconds / env.step_dt)
+  # A live stream runs on the wall clock: keep simulated time in step with it,
+  # rendering every other step (25 fps) so a frame fits the 20 ms budget.
+  pace = isinstance(source, ZmqSource)
+  render_every = 2 if pace else 1
+  start = time.perf_counter()
   frames = []
-  for _ in range(steps):
+  for i in range(steps):
+    if pace:
+      delay = start + i * env.step_dt - time.perf_counter()
+      if delay > 0:
+        time.sleep(delay)
     with torch.no_grad():
       env.step(policy(None))
+    if i % render_every:
+      continue
     frame = env.render()
     if frame is not None:
       frames.append(frame)
   Path(args.video).parent.mkdir(parents=True, exist_ok=True)
-  media.write_video(args.video, frames, fps=round(1.0 / env.step_dt))
+  media.write_video(args.video, frames, fps=round(1.0 / (env.step_dt * render_every)))
   print(f"[INFO] wrote {args.video} ({len(frames)} frames)", flush=True)
 
 

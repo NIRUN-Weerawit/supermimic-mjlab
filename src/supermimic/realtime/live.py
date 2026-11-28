@@ -202,7 +202,7 @@ class LiveReference:
     if not self._engaged:
       heading = yaw_quat(quat_yaw(robot_root_quat))
       self._standby.push(ReferenceFrame(self.default_joint_pos, heading))
-      return self._standby.goal(robot_root_quat, device=device)[1]
+      return self._standby.goal(robot_root_quat)[1].to(device)
     q, quat, pos, _ = self.interp.query(self._producer_time(now))
     self.buffer.push(ReferenceFrame(q, quat, pos))
     if self._needs_align:
@@ -210,7 +210,8 @@ class LiveReference:
       self._needs_align = False
     assert self._last_arrival is not None
     self.staleness = now - self._last_arrival
-    return self.buffer.goal(robot_root_quat, device=device)[1]
+    # Assemble on the CPU (tiny tensors) and copy once: ~0.4 ms vs ~10 ms.
+    return self.buffer.goal(robot_root_quat)[1].to(device)
 
 
 def resolve_joint_pos(

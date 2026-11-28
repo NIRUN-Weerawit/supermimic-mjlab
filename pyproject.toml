@@ -38,6 +38,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]
+live = ["pyzmq>=26"]
 
 [project.scripts]
 supermimic-train = "supermimic.scripts.train:main"
