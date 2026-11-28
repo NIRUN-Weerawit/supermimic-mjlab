@@ -2,7 +2,7 @@
 
 import torch
 
-from supermimic.mdp.features import GoalFeatures
+from supermimic.mdp.features import GoalFeatures, goal_window_offset
 
 
 def _reference(frames: int, num_joints: int = 3) -> dict[str, torch.Tensor]:
@@ -52,3 +52,8 @@ def test_goal_is_root_relative():
   # Same world anchor, different robot root: the relative position changes.
   assert torch.allclose(wm_near[0, 2:5], torch.tensor([5.0, 0.0, 0.0]))
   assert torch.allclose(wm_far[0, 2:5], torch.tensor([-0.0, 0.0, 0.0]))
+
+
+def test_goal_window_offsets():
+  assert goal_window_offset("lookahead", 10, 5) == 0
+  assert goal_window_offset("causal", 10, 5) == -45

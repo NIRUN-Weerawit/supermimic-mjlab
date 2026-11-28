@@ -53,6 +53,7 @@ from supermimic.algo.state import (
   build_kinematics,
 )
 from supermimic.mdp.commands import MotionLibraryCommand, max_step_reward_ceiling
+from supermimic.mdp.features import goal_window_offset
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -137,6 +138,21 @@ class SuperMimicTrainer:
     assert isinstance(command, MotionLibraryCommand)
     self.command: MotionLibraryCommand = command
     self.library = self.command.library
+    if (command.cfg.goal_frames, command.cfg.goal_stride) != (
+      cfg.goal_frames,
+      cfg.goal_stride,
+    ):
+      raise ValueError(
+        f"Goal window mismatch: command {command.cfg.goal_frames}x"
+        f"{command.cfg.goal_stride} vs SuperMimicCfg {cfg.goal_frames}x"
+        f"{cfg.goal_stride}."
+      )
+    # One source of truth for the window position: the env command (rollout
+    # goals) and ``_goal_for`` (imagined goals) must agree.
+    self.goal_offset = goal_window_offset(
+      cfg.goal_mode, cfg.goal_frames, cfg.goal_stride
+    )
+    command.cfg.goal_offset = self.goal_offset
     body_names = self.command.cfg.body_names
     self.spec = SuperMimicStateSpec.from_env(env, body_names)
     self.extractor = StateExtractor(env, self.spec)
@@ -694,7 +710,11 @@ class SuperMimicTrainer:
     self, clip_ids: torch.Tensor, times: torch.Tensor, aux_state: torch.Tensor
   ) -> tuple[torch.Tensor, torch.Tensor]:
     reference = self.library.gather(
-      clip_ids, times, self.cfg.goal_frames, stride=self.cfg.goal_stride
+      clip_ids,
+      times,
+      self.cfg.goal_frames,
+      offset=self.goal_offset,
+      stride=self.cfg.goal_stride,
     )
     return self.command.goal_features.from_reference(
       reference, aux_state[..., 0:3], aux_state[..., 3:7]

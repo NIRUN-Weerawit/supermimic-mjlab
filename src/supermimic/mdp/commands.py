@@ -35,6 +35,10 @@ class MotionLibraryCommandCfg(CommandTermCfg):
   goal_frames: int = 10
   goal_stride: int = 5
   """Reference-frame spacing of the goal window (official stride 5)."""
+  goal_offset: int = 0
+  """First goal frame relative to the current one; 0 = official lookahead,
+  ``-(goal_frames - 1) * goal_stride`` = causal (see ``features.GoalMode``).
+  The trainer overwrites this from ``SuperMimicCfg.goal_mode``."""
   sampling_mode: Literal["start", "uniform", "return", "cycle"] = "return"
   pose_range: dict[str, tuple[float, float]] = field(default_factory=dict)
   velocity_range: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -145,7 +149,7 @@ class MotionLibraryCommand(CommandTerm):
       self.clip_ids,
       self.time_steps,
       self.cfg.goal_frames,
-      offset=0,
+      offset=self.cfg.goal_offset,
       stride=self.cfg.goal_stride,
     )
     return self.goal_features.from_reference(

@@ -57,7 +57,8 @@ def _write_synthetic_motion(path: Path, frames: int = 80) -> None:
 
 
 @pytest.mark.slow
-def test_training_smoke(tmp_path):
+@pytest.mark.parametrize("goal_mode", ["lookahead", "causal"])
+def test_training_smoke(tmp_path, goal_mode):
   if not torch.cuda.is_available():
     pytest.skip("SuperMimic training smoke test requires CUDA.")
   motion = tmp_path / "standing.npz"
@@ -85,9 +86,22 @@ def test_training_smoke(tmp_path):
     log_dir=str(tmp_path),
     experiment_name="smoke",
     device="cuda:0",
+    goal_mode=goal_mode,
   )
   trainer = SuperMimicTrainer(env, cfg)
   try:
+    expected = 0 if goal_mode == "lookahead" else -45
+    assert trainer.goal_offset == expected
+    assert trainer.command.cfg.goal_offset == expected
+    # The window's "current" slot (first for lookahead, last for causal)
+    # carries the reference frame being tracked this step.
+    cmd = trainer.command
+    cmd.time_steps[:] = 60
+    _, actor_goal = cmd.goal()
+    slot = 0 if goal_mode == "lookahead" else cfg.goal_frames - 1
+    nj = cmd.num_joints
+    current = actor_goal[:, slot * 2 * nj : slot * 2 * nj + nj]
+    assert torch.allclose(current, cmd.joint_pos, atol=1e-6)
     trainer.train()
     path = trainer.save()
     assert path.exists()

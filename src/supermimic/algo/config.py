@@ -60,6 +60,10 @@ class SuperMimicCfg:
   goal_frames: int = 10
   goal_stride: int = 5
   """Reference-frame spacing of the goal window (official ``GOAL_FRAME_STRIDE``)."""
+  goal_mode: Literal["lookahead", "causal"] = "lookahead"
+  """``lookahead`` (official): frames t..t+45; ``causal``: frames t-45..t, for
+  live teleoperation (``mdp.features.GoalMode``).  Saved in checkpoints, so
+  play/evaluate rebuild the same window."""
 
   # Termination.
   termination_softness: float = 0.05

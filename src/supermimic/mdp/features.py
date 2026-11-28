@@ -25,6 +25,7 @@ The actor's proprio layout is also the official one::
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
@@ -39,6 +40,28 @@ NUM_GOAL_FRAMES = 10
 GOAL_FRAME_STRIDE = 5
 GOAL_REL_POS_DIM = 3 * NUM_GOAL_FRAMES
 GOAL_REL_ORI_DIM = 6 * NUM_GOAL_FRAMES
+
+GoalMode = Literal["lookahead", "causal"]
+"""Where the goal window sits relative to the current reference frame ``t``.
+
+* ``"lookahead"`` (official): frames ``t, t+s, ..., t+(N-1)s`` -- needs the
+  future, so it only works for recorded motions.
+* ``"causal"``: frames ``t-(N-1)s, ..., t-s, t`` -- oldest first, the current
+  frame last.  Every input is available from a live stream, so the policy can
+  track teleoperation with no added delay.  Frames before a clip's start
+  repeat frame 0 (``MotionLibrary.global_index`` clamps).
+
+The goal layout and dimensions are identical; only the frame times differ.
+"""
+
+
+def goal_window_offset(mode: GoalMode, frames: int, stride: int) -> int:
+  """Offset of the window's first frame from ``t`` (control steps)."""
+  if mode == "lookahead":
+    return 0
+  if mode == "causal":
+    return -(frames - 1) * stride
+  raise ValueError(f"Unknown goal mode {mode!r}; expected 'lookahead' or 'causal'.")
 
 
 class GoalFeatures:
