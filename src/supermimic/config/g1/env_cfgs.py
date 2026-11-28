@@ -72,10 +72,51 @@ def unitree_g1_supermimic_env_cfg(
     episode_length_s=1e9 if play else 10.0,
   )
 
+  # Gesture-specific action scales. The official G1_ACTION_SCALE (0.25*effort/stiffness)
+  # caps arm commands at ~+/-25 deg and wrist pitch/yaw at ~+/-4 deg from the default
+  # pose, but these expressive gestures demand up to 96 deg shoulder roll, 100 deg
+  # knee flexion, etc. -- physically unreachable targets produce the "stiff arms"
+  # look no matter how well the policy learns. Each value below = max(official scale,
+  # 1.15 * observed reference range around the KNEES_BENT default pose) over all 28
+  # emotional-gesture clips (2026-11-21 reachability audit). Joints already covered by
+  # the official scale keep it. Hardware joint limits are far larger, and the
+  # joint_limit reward penalizes actual (servo-clamped) positions, so this is safe.
+  G1_GESTURE_ACTION_SCALE = {
+    "left_hip_pitch_joint": 1.072,
+    "left_hip_roll_joint": 0.382,
+    "left_hip_yaw_joint": 0.872,
+    "left_knee_joint": 1.241,
+    "left_ankle_pitch_joint": 0.903,
+    "left_ankle_roll_joint": 0.439,
+    "right_hip_pitch_joint": 0.610,
+    "right_hip_roll_joint": 0.351,
+    "right_hip_yaw_joint": 1.004,
+    "right_knee_joint": 0.616,
+    "right_ankle_pitch_joint": 0.700,
+    "right_ankle_roll_joint": 0.439,
+    "waist_yaw_joint": 0.548,
+    "waist_pitch_joint": 0.439,
+    "waist_roll_joint": 0.514,
+    "left_shoulder_pitch_joint": 1.227,
+    "left_shoulder_roll_joint": 1.696,
+    "left_shoulder_yaw_joint": 1.421,
+    "left_elbow_joint": 1.668,
+    "left_wrist_roll_joint": 1.529,
+    "left_wrist_pitch_joint": 0.584,
+    "left_wrist_yaw_joint": 1.322,
+    "right_shoulder_pitch_joint": 0.939,
+    "right_shoulder_roll_joint": 0.439,
+    "right_shoulder_yaw_joint": 0.535,
+    "right_elbow_joint": 0.730,
+    "right_wrist_roll_joint": 1.319,
+    "right_wrist_pitch_joint": 0.273,
+    "right_wrist_yaw_joint": 0.477,
+  }
+
   joint_pos_action = JointPositionActionCfg(
     entity_name="robot",
     actuator_names=(".*",),
-    scale=G1_ACTION_SCALE,
+    scale=G1_GESTURE_ACTION_SCALE,
     use_default_offset=True,
   )
 
