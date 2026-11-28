@@ -57,11 +57,14 @@ from supermimic.algo.trainer import (
   build_optimizers,
 )
 from supermimic.algo.velocity import (
-  VELOCITY_REWARD_TERMS,
+  SHAPING_TERMS,
+  TABLE_A6_TERMS,
   VelocityRewardCfg,
+  site_kinematics,
   soft_fall_prob,
   velocity_reward,
 )
+from supermimic.mdp.velocity import velocity_reward_constants
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -91,16 +94,23 @@ class SuperMimicVelocityCfg(SuperMimicCfg):
 
 
 def reward_cfg_from_env(env: ManagerBasedRlEnv) -> VelocityRewardCfg:
-  """Read Table A.6 weights and fall thresholds from the live env config.
+  """Read reward weights, tolerances and fall thresholds from the live env.
 
   The analytic (imagined) reward must score exactly what the simulator scores,
-  so the env is the single source of truth, as in the motion trainer.
+  so the env is the single source of truth, as in the motion trainer.  The
+  Table A.6 terms are required; a shaping term the env does not define is
+  scored with weight 0.
   """
-  base = VelocityRewardCfg(dt=env.step_dt)
   rewards = env.cfg.rewards
-  missing = [name for name in VELOCITY_REWARD_TERMS if name not in rewards]
+  missing = [name for name in TABLE_A6_TERMS if name not in rewards]
   if missing:
     raise ValueError(f"Velocity env is missing reward terms {missing}")
+  shared = rewards["lin_vel"].params.get("reward_cfg")
+  base = replace(shared or VelocityRewardCfg.table_a6(), dt=env.step_dt)
+  shaping = {
+    f"{name}_weight": float(rewards[name].weight) if name in rewards else 0.0
+    for name in SHAPING_TERMS
+  }
   fall = env.cfg.terminations.get("fall")
   if fall is None:
     raise ValueError("Velocity env has no 'fall' termination")
@@ -112,6 +122,7 @@ def reward_cfg_from_env(env: ManagerBasedRlEnv) -> VelocityRewardCfg:
     joint_limit_weight=float(rewards["joint_limit"].weight),
     torso_lean_weight=float(rewards["torso_lean"].weight),
     torso_rate_weight=float(rewards["torso_rate"].weight),
+    **shaping,
     fall_height=float(fall.params["height"]),
     fall_tilt=float(fall.params["tilt"]),
   )
@@ -154,8 +165,10 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
     self.reward_cfg = reward_cfg_from_env(env)
     self.max_step_reward = self.reward_cfg.max_step_reward
 
-    # Forward kinematics only needs the torso (plus its ancestors).
-    self.spec = SuperMimicStateSpec.from_env(env, (cfg.torso_body_name,))
+    # Forward kinematics needs the torso and the feet (plus their ancestors).
+    self.reward_constants = velocity_reward_constants(env, self.reward_cfg)
+    foot_bodies = self.reward_constants.foot_body_names
+    self.spec = SuperMimicStateSpec.from_env(env, (cfg.torso_body_name, *foot_bodies))
     self.extractor = StateExtractor(env, self.spec, torso_body_name=cfg.torso_body_name)
     self.kinematics = build_kinematics(env, self.spec)
     self.forward_kinematics = (
@@ -164,6 +177,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       else self.kinematics.forward_with_velocity
     )
     self.torso_index = int(self.spec.tracked_body_indices[0].item())
+    self.foot_indices = self.spec.tracked_body_indices[1:].clone()
 
     self.representation = GenCoordRepresentation(
       GenCoordCfg(
@@ -464,14 +478,22 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
     context: torch.Tensor,
     command: torch.Tensor,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One imagined step: dynamics → FK → Table A.6 reward → soft fall."""
+    """One imagined step: dynamics → FK → reward → soft fall."""
     next_aux, next_rep = self.world_model(aux, rep, action, context)
     full_state = self.representation.reconstruct_full_state(next_aux, next_rep)
     root_pos, root_quat, joint_pos, root_lin_vel, root_ang_vel, joint_vel = (
       decompose_full_state(full_state, self.spec.num_joints)
     )
-    _, body_quat, _, body_ang_vel = self.forward_kinematics(
+    body_pos, body_quat, body_lin_vel, body_ang_vel = self.forward_kinematics(
       root_pos, root_quat, root_lin_vel, root_ang_vel, joint_pos, joint_vel
+    )
+    feet = self.foot_indices
+    foot_pos, foot_vel = site_kinematics(
+      body_pos[:, feet],
+      body_quat[:, feet],
+      body_lin_vel[:, feet],
+      body_ang_vel[:, feet],
+      self.reward_constants.foot_site_offset,  # type: ignore[arg-type]
     )
     reward, _ = velocity_reward(
       self.reward_cfg,
@@ -485,6 +507,10 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       action=action,
       prev_action=prev_action,
       command=command,
+      joint_vel=joint_vel,
+      foot_pos_w=foot_pos,
+      foot_lin_vel_w=foot_vel,
+      constants=self.reward_constants,
     )
     term_prob = soft_fall_prob(
       root_pos[..., 2], root_quat, self.reward_cfg, self.cfg.termination_softness

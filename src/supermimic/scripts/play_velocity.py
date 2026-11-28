@@ -49,6 +49,7 @@ from supermimic.runners.velocity_policy import (
   command_ranges,
   load_velocity_cfg,
   resolve_run_dir,
+  reward_cfg_from_checkpoint,
 )
 
 ViewerChoice = Literal["auto", "native", "viser"]
@@ -151,6 +152,7 @@ def main() -> None:
     rel_standing_envs=float(cfg.extra.get("rel_standing_envs", 0.1))
     if args.random_commands
     else 0.0,
+    reward=reward_cfg_from_checkpoint(cfg),
     **ranges,
   )
   if args.no_terminations:

@@ -23,7 +23,11 @@ from mjlab.utils.torch import configure_torch_backends
 from supermimic.algo.representation import decompose_full_state
 from supermimic.algo.velocity_trainer import SuperMimicVelocityTrainer
 from supermimic.config.g1.velocity_env_cfgs import unitree_g1_velocity_env_cfg
-from supermimic.runners.velocity_policy import load_velocity_cfg, resolve_run_dir
+from supermimic.runners.velocity_policy import (
+  load_velocity_cfg,
+  resolve_run_dir,
+  reward_cfg_from_checkpoint,
+)
 
 
 @dataclass
@@ -56,7 +60,10 @@ def main() -> None:
     ranges = {"lin_vel_x": (vx, vx), "lin_vel_y": (vy, vy), "ang_vel_z": (wz, wz)}
     standing = 0.0
   env_cfg = unitree_g1_velocity_env_cfg(
-    num_envs=args.num_envs, rel_standing_envs=standing, **ranges
+    num_envs=args.num_envs,
+    rel_standing_envs=standing,
+    reward=reward_cfg_from_checkpoint(cfg),
+    **ranges,
   )
   env_cfg.episode_length_s = args.steps * env_cfg.decimation * env_cfg.sim.mujoco.timestep
   env = ManagerBasedRlEnv(env_cfg, device=args.device)

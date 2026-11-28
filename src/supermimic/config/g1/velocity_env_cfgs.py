@@ -182,14 +182,19 @@ def unitree_g1_velocity_env_cfg(
     ),
   }
 
-  # Table A.6.  The reward manager multiplies each term by ``weight · Δt``,
-  # exactly like the analytic reward used in imagination.
+  # Table A.6 + shaping terms.  The reward manager multiplies each term by
+  # ``weight · Δt``, exactly like the analytic reward used in imagination; the
+  # full ``reward`` cfg rides along so the trainer reads the same tolerances.
   weights = reward.weights()
   cfg.rewards = {
     name: RewardTermCfg(
       func=velocity_reward_term,
       weight=weight,
-      params={"term": name, "command_name": VELOCITY_COMMAND_NAME},
+      params={
+        "term": name,
+        "command_name": VELOCITY_COMMAND_NAME,
+        "reward_cfg": reward,
+      },
     )
     for name, weight in weights.items()
   }

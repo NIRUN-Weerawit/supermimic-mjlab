@@ -38,6 +38,7 @@ from supermimic.runners.velocity_policy import (
   command_ranges,
   load_velocity_cfg,
   resolve_run_dir,
+  reward_cfg_from_checkpoint,
 )
 
 
@@ -122,6 +123,7 @@ def main() -> None:
   env_cfg = unitree_g1_velocity_env_cfg(
     num_envs=max(1, args.rollout_envs),
     rel_standing_envs=float(cfg.extra.get("rel_standing_envs", 0.1)),
+    reward=reward_cfg_from_checkpoint(cfg),
     **ranges,
   )
   env_cfg.episode_length_s = max(1, args.rollout_steps) * env_cfg.decimation * (

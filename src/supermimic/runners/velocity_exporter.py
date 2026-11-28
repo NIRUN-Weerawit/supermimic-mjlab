@@ -166,27 +166,12 @@ def deployment_metadata(env: ManagerBasedRlEnv) -> dict[str, Any]:
 
 def _pd_gains(env: ManagerBasedRlEnv, joint_names: list[str]) -> dict[str, Any]:
   """Position-actuator gains read from the compiled MuJoCo model."""
-  import mujoco
+  from supermimic.mdp.velocity import actuator_pd_gains
 
-  model = env.sim.mj_model
-  kp, kd, effort = {}, {}, {}
-  for a in range(model.nu):
-    if model.actuator_trntype[a] != mujoco.mjtTrn.mjTRN_JOINT:
-      continue
-    joint = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_JOINT, model.actuator_trnid[a, 0])
-    if joint is None:
-      continue
-    kp[joint] = float(model.actuator_gainprm[a, 0])
-    kd[joint] = float(-model.actuator_biasprm[a, 2])
-    if model.actuator_forcelimited[a]:
-      effort[joint] = float(model.actuator_forcerange[a, 1])
-  short = {name.split("/")[-1]: name for name in kp}
-  ordered = [short.get(n, n) for n in joint_names]
+  del joint_names  # actuator_pd_gains orders by the robot's joints.
   return {
     "source": "MuJoCo position actuators (gainprm[0], -biasprm[2], forcerange)",
-    "stiffness": [kp.get(n) for n in ordered],
-    "damping": [kd.get(n) for n in ordered],
-    "effort_limit": [effort.get(n) for n in ordered],
+    **actuator_pd_gains(env),
   }
 
 

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from supermimic.algo.velocity import VelocityRewardCfg
 from supermimic.algo.velocity_trainer import (
   SuperMimicVelocityCfg,
   SuperMimicVelocityTrainer,
@@ -70,6 +71,28 @@ def command_ranges(cfg: SuperMimicVelocityCfg) -> dict[str, tuple[float, float]]
     key: tuple(float(v) for v in extra.get(key, default))  # type: ignore[misc]
     for key, default in FALLBACK_RANGES.items()
   }
+
+
+def reward_cfg_from_checkpoint(cfg: SuperMimicVelocityCfg) -> VelocityRewardCfg:
+  """The reward the checkpoint was trained with.
+
+  Checkpoints from before the shaping terms existed record no reward and were
+  trained on Table A.6 alone, so they get :meth:`VelocityRewardCfg.table_a6`.
+  """
+  saved = (cfg.extra or {}).get("reward")
+  if saved is None:
+    return VelocityRewardCfg.table_a6()
+  known = {f.name for f in dataclasses.fields(VelocityRewardCfg)}
+  values = {}
+  for key, value in saved.items():
+    if key not in known:
+      continue
+    # JSON / torch round-trips turn tuples into lists; the cfg is frozen and
+    # compared by value, so restore the tuple types.
+    if isinstance(value, list):
+      value = tuple(tuple(v) if isinstance(v, list) else v for v in value)
+    values[key] = value
+  return VelocityRewardCfg(**values)
 
 
 def build_velocity_trainer(
