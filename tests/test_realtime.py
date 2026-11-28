@@ -1,0 +1,214 @@
+"""Real-time PICO -> G1 pipeline: SMPL frames, IK, wire format, goal window."""
+
+import json
+
+import numpy as np
+import pytest
+import torch
+from scipy.spatial.transform import Rotation
+
+from supermimic.mdp.features import GoalFeatures
+from supermimic.realtime import (
+  GoalWindowCfg,
+  PoseMessageDecoder,
+  ReferenceBuffer,
+  ReferenceFrame,
+  SampleInterpolator,
+  SmplFrame,
+  SmplSkeleton,
+  SmplToG1Retargeter,
+)
+from supermimic.realtime.goal import quat_yaw, yaw_quat
+from supermimic.realtime.retarget import G1_T_POSE
+from supermimic.realtime.stream import HEADER_SIZE, frames_from_fields
+
+
+def _frame(pose: np.ndarray, skeleton: SmplSkeleton | None = None) -> SmplFrame:
+  return SmplFrame(
+    timestamp=0.0,
+    smpl_pose=pose,
+    body_quat_w=np.array([1.0, 0.0, 0.0, 0.0]),
+    smpl_joints=None if skeleton is None else skeleton.joint_positions(pose),
+  )
+
+
+def _skeleton() -> SmplSkeleton:
+  # Rest offsets of a ~1.7 m SMPL body (canonical axes: x left, y up, z fwd).
+  off = np.zeros((24, 3))
+  off[1], off[2] = [0.06, -0.09, 0.0], [-0.06, -0.09, 0.0]
+  off[4], off[5] = [0.0, -0.38, 0.0], [0.0, -0.38, 0.0]
+  off[7], off[8] = [0.0, -0.40, 0.0], [0.0, -0.40, 0.0]
+  off[10], off[11] = [0.0, -0.05, 0.12], [0.0, -0.05, 0.12]
+  off[3], off[6], off[9] = [0, 0.11, 0], [0, 0.13, 0], [0, 0.06, 0]
+  off[12], off[15] = [0, 0.21, 0], [0, 0.09, 0]
+  off[13], off[14] = [0.08, 0.11, 0], [-0.08, 0.11, 0]
+  off[16], off[17] = [0.12, 0.0, 0], [-0.12, 0.0, 0]
+  off[18], off[19] = [0.26, 0.0, 0], [-0.26, 0.0, 0]
+  off[20], off[21] = [0.25, 0.0, 0], [-0.25, 0.0, 0]
+  off[22], off[23] = [0.08, 0.0, 0], [-0.08, 0.0, 0]
+  return SmplSkeleton(rest_offsets=off)
+
+
+def test_skeleton_round_trip_recovers_offsets():
+  sk = _skeleton()
+  rng = np.random.default_rng(0)
+  poses = rng.normal(scale=0.3, size=(5, 21, 3))
+  joints = np.stack([sk.joint_positions(p) for p in poses])
+  est = SmplSkeleton.from_frames(poses, joints)
+  assert np.allclose(est.rest_offsets, sk.rest_offsets, atol=1e-9)
+
+
+def test_rest_pose_is_upright_in_pelvis_frame():
+  joints = _skeleton().joint_positions(np.zeros((21, 3)))
+  assert joints[15, 2] > 0.5  # head up (+z)
+  assert joints[1, 1] > 0 > joints[2, 1]  # left hip on +y
+  assert joints[10, 0] > joints[7, 0]  # toes forward (+x)
+
+
+@pytest.fixture(scope="module")
+def retargeter() -> SmplToG1Retargeter:
+  return SmplToG1Retargeter()
+
+
+def test_rest_pose_maps_to_g1_t_pose(retargeter):
+  retargeter.reset()
+  q = retargeter.solve(_frame(np.zeros((21, 3)), _skeleton()))
+  for name, value in G1_T_POSE.items():
+    assert q[retargeter.joint_names.index(name)] == pytest.approx(value, abs=0.1)
+  legs = [i for i, n in enumerate(retargeter.joint_names) if "knee" in n]
+  assert np.abs(q[legs]).max() < 0.15
+
+
+def test_knee_flexion_transfers(retargeter):
+  pose = np.zeros((21, 3))
+  pose[3] = [1.0, 0.0, 0.0]  # SMPL l_knee (joint 4): +x = flex in canonical axes
+  retargeter.reset()
+  q = retargeter.solve(_frame(pose, _skeleton()))
+  left = q[retargeter.joint_names.index("left_knee_joint")]
+  right = q[retargeter.joint_names.index("right_knee_joint")]
+  assert left == pytest.approx(1.0, abs=0.15)
+  assert abs(right) < 0.15
+
+
+def test_solutions_respect_joint_limits(retargeter):
+  pose = np.random.default_rng(1).normal(scale=1.0, size=(21, 3))
+  retargeter.reset()
+  q = retargeter.solve(_frame(pose, _skeleton()))
+  assert np.all(q >= retargeter.lower - 1e-9)
+  assert np.all(q <= retargeter.upper + 1e-9)
+
+
+def _pack(fields: dict[str, np.ndarray], topic: str = "pose") -> bytes:
+  """Mirror of gear_sonic ``pack_pose_message`` (protocol v3)."""
+  names = {np.float32: "f32", np.float64: "f64", np.int64: "i64", np.bool_: "bool"}
+  meta, blobs = [], []
+  for key, value in fields.items():
+    meta.append({"name": key, "dtype": names[value.dtype.type], "shape": list(value.shape)})
+    blobs.append(np.ascontiguousarray(value).tobytes())
+  header = json.dumps({"v": 3, "endian": "le", "count": 1, "fields": meta})
+  return topic.encode() + header.encode().ljust(HEADER_SIZE, b"\x00") + b"".join(blobs)
+
+
+def test_wire_format_round_trip():
+  n = 3
+  fields = {
+    "smpl_pose": np.arange(n * 63, dtype=np.float32).reshape(n, 21, 3),
+    "smpl_joints": np.ones((n, 24, 3), dtype=np.float32),
+    "body_quat_w": np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (n, 1)),
+    "frame_timestamp_ns": np.array([0, 20_000_000, 40_000_000], dtype=np.int64),
+    "frame_index": np.array([7, 8, 9], dtype=np.int64),
+    "toggle_data_collection": np.array([False]),
+  }
+  decoded = PoseMessageDecoder().decode(_pack(fields))
+  frames = frames_from_fields(decoded)
+  assert [f.frame_index for f in frames] == [7, 8, 9]
+  assert frames[1].timestamp == pytest.approx(0.02)
+  assert np.array_equal(frames[2].smpl_pose, fields["smpl_pose"][2])
+  with pytest.raises(ValueError):
+    PoseMessageDecoder().decode(_pack(fields)[:-4])
+
+
+def test_interpolator_interpolates_and_holds():
+  interp = SampleInterpolator()
+  q = np.zeros(2)
+  interp.push(0.0, q, np.array([1.0, 0, 0, 0]), received_at=10.05)
+  interp.push(0.1, q + 1.0, yaw_quat(1.0), received_at=10.12)
+  mid, quat, _, stale = interp.query(0.05)
+  assert np.allclose(mid, 0.5) and stale == 0.0
+  assert quat_yaw(quat) == pytest.approx(0.5)
+  held, _, _, stale = interp.query(0.3)
+  assert np.allclose(held, 1.0) and stale == pytest.approx(0.2)
+  assert interp.clock_offset == pytest.approx(10.02)
+
+
+def _filled_buffer(delay: int, frames: int = 60) -> ReferenceBuffer:
+  buf = ReferenceBuffer(29, GoalWindowCfg(delay_steps=delay))
+  for i in range(frames):
+    buf.push(ReferenceFrame(np.full(29, float(i)), yaw_quat(0.3)))
+  return buf
+
+
+def test_delayed_window_uses_only_past_frames():
+  buf = _filled_buffer(delay=45)
+  assert buf.ready
+  assert buf.window_indices().tolist() == list(range(14, 60, 5))
+  hold = _filled_buffer(delay=0)
+  assert hold.window_indices().tolist() == [59] * 10
+
+
+def test_goal_matches_goal_features_layout():
+  buf = _filled_buffer(delay=45)
+  root = np.array([1.0, 0.0, 0.0, 0.0])
+  wm, actor = buf.goal(root)
+  assert actor.shape == (1, 640) and wm.shape == (1, 670)
+  win = buf.window()
+  ref = {
+    "joint_pos": torch.tensor(win["joint_pos"], dtype=torch.float32)[None],
+    "joint_vel": torch.tensor(win["joint_vel"], dtype=torch.float32)[None],
+    "body_pos": torch.zeros(1, 10, 1, 3),
+    "body_quat": torch.tensor(win["anchor_quat_w"], dtype=torch.float32)[None, :, None],
+  }
+  _, expected = GoalFeatures(29, 0).from_reference(
+    ref, torch.zeros(1, 3), torch.tensor(root, dtype=torch.float32)[None]
+  )
+  assert torch.allclose(actor, expected)
+  # Constant +1 rad/frame ramp -> joint velocity converges to 50 rad/s.
+  assert win["joint_vel"][-1, 0] == pytest.approx(50.0, rel=1e-3)
+
+
+def test_align_heading_cancels_yaw_mismatch():
+  buf = _filled_buffer(delay=0)
+  robot = Rotation.from_euler("z", -1.2).as_quat(scalar_first=True)
+  buf.align_heading(robot)
+  _, actor = buf.goal(robot)
+  rel_ori = actor[0, -6:].reshape(3, 2)
+  assert torch.allclose(rel_ori, torch.eye(3)[:, :2], atol=1e-5)
+
+
+def test_causal_window_ends_at_newest_frame():
+  buf = ReferenceBuffer(29, GoalWindowCfg(mode="causal", delay_steps=0))
+  for i in range(60):
+    buf.push(ReferenceFrame(np.full(29, float(i)), yaw_quat(0.0)))
+  assert buf.ready
+  assert buf.window_indices().tolist() == list(range(14, 60, 5))
+  assert buf.window()["joint_pos"][-1, 0] == 59.0
+
+
+def test_causal_window_clamps_before_history_fills():
+  buf = ReferenceBuffer(29, GoalWindowCfg(mode="causal"))
+  for i in range(3):
+    buf.push(ReferenceFrame(np.full(29, float(i)), yaw_quat(0.0)))
+  assert not buf.ready
+  # Same rule as MotionLibrary at a clip start: missing history repeats frame 0.
+  assert buf.window_indices().tolist() == [0] * 9 + [2]
+
+
+def test_window_cfg_follows_checkpoint_cfg():
+  cfg = GoalWindowCfg.from_supermimic({"goal_frames": 10, "goal_stride": 5})
+  assert cfg.mode == "lookahead"
+  cfg = GoalWindowCfg.from_supermimic(
+    {"goal_frames": 10, "goal_stride": 5, "goal_mode": "causal"}
+  )
+  assert cfg.mode == "causal"
+  with pytest.raises(ValueError):
+    ReferenceBuffer(29, GoalWindowCfg(mode="sideways"))
