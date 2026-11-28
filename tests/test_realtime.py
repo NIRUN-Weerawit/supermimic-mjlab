@@ -19,6 +19,7 @@ from supermimic.realtime import (
   SmplToG1Retargeter,
 )
 from supermimic.realtime.goal import quat_yaw, yaw_quat
+from supermimic.realtime.live import LiveReference, LiveReferenceCfg, ReplaySource
 from supermimic.realtime.retarget import G1_T_POSE
 from supermimic.realtime.stream import HEADER_SIZE, frames_from_fields
 
@@ -212,3 +213,75 @@ def test_window_cfg_follows_checkpoint_cfg():
   assert cfg.mode == "causal"
   with pytest.raises(ValueError):
     ReferenceBuffer(29, GoalWindowCfg(mode="sideways"))
+
+
+def _stream_frame(t: float, pose: np.ndarray, yaw: float = 0.0) -> SmplFrame:
+  return SmplFrame(
+    timestamp=t,
+    smpl_pose=pose,
+    body_quat_w=yaw_quat(yaw),
+    smpl_joints=_skeleton().joint_positions(pose),
+  )
+
+
+def _live(retargeter, mode: str = "causal", names=None) -> LiveReference:
+  names = list(retargeter.joint_names) if names is None else names
+  return LiveReference(
+    names,
+    np.full(len(names), 0.1),
+    LiveReferenceCfg(GoalWindowCfg(mode=mode), jitter_margin=0.04),
+    retargeter=retargeter,
+  )
+
+
+def test_live_reference_stands_until_first_frame(retargeter):
+  live = _live(retargeter)
+  robot = yaw_quat(0.7)
+  goal = live.step(0.0, robot)
+  assert not live.engaged and goal.shape == (1, 640)
+  assert np.allclose(live._standby.window()["joint_pos"], 0.1)
+  # Standby frames carry the robot's own heading: rel_ori is identity.
+  assert torch.allclose(goal[0, -6:].reshape(3, 2), torch.eye(3)[:, :2], atol=1e-5)
+
+
+def test_live_reference_aligns_heading_and_orders_joints(retargeter):
+  names = list(reversed(retargeter.joint_names))
+  live = _live(retargeter, names=names)
+  pose = np.zeros((21, 3))
+  pose[3] = [1.0, 0.0, 0.0]  # left knee flex
+  robot = yaw_quat(-1.0)
+  for i in range(5):
+    live.ingest([_stream_frame(i * 0.02, pose, yaw=2.0)], now=10.0 + i * 0.02)
+  goal = live.step(10.1, robot)
+  assert live.engaged
+  newest = live.buffer.window()["joint_pos"][-1]
+  assert newest[names.index("left_knee_joint")] == pytest.approx(1.0, abs=0.15)
+  assert torch.allclose(goal[0, -6:].reshape(3, 2), torch.eye(3)[:, :2], atol=1e-4)
+
+
+def test_live_reference_skips_backlog_when_control_clock_lags(retargeter):
+  live = _live(retargeter)
+  pose = np.zeros((21, 3))
+  live.ingest([_stream_frame(0.0, pose)], now=0.0)
+  live.step(0.0, yaw_quat(0.0))
+  # 2 s of stream arrives while the controller is stalled at now = 0.02.
+  live.ingest([_stream_frame(0.02 * k, pose) for k in range(1, 101)], now=0.02)
+  live.step(0.02, yaw_quat(0.0))
+  # Follow the operator's current pose (minus the margin), not the backlog.
+  assert live._query_t == pytest.approx(2.0 - 0.04)
+
+
+def test_replay_source_releases_on_consumer_clock(tmp_path):
+  n = 10
+  fields = {
+    "smpl_pose": np.zeros((n, 21, 3), dtype=np.float32),
+    "body_quat_w": np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (n, 1)),
+    "frame_timestamp_ns": (np.arange(n) * 20_000_000).astype(np.int64),
+    "frame_index": np.arange(n, dtype=np.int64),
+  }
+  path = tmp_path / "ep.npz"
+  np.savez(path, **fields)
+  src = ReplaySource(path, delay=1.0)
+  assert src.poll(5.0) == []  # starts the clock: frames from t = 6.0
+  assert len(src.poll(6.05)) == 3  # t = 0, 0.02, 0.04
+  assert len(src.poll(100.0)) == 7 and src.finished
