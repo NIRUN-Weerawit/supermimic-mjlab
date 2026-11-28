@@ -21,11 +21,9 @@ from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
 from mjlab.utils.torch import configure_torch_backends
 
 from supermimic.algo.representation import decompose_full_state
-from supermimic.algo.velocity_trainer import (
-  SuperMimicVelocityCfg,
-  SuperMimicVelocityTrainer,
-)
+from supermimic.algo.velocity_trainer import SuperMimicVelocityTrainer
 from supermimic.config.g1.velocity_env_cfgs import unitree_g1_velocity_env_cfg
+from supermimic.runners.velocity_policy import load_velocity_cfg, resolve_run_dir
 
 
 @dataclass
@@ -41,22 +39,10 @@ class EvalVelocityArgs:
   output: str | None = None
 
 
-def load_velocity_cfg(run_dir: Path, device: str) -> SuperMimicVelocityCfg:
-  saved = torch.load(run_dir / "world_model.pt", map_location="cpu", weights_only=False)
-  cfg = SuperMimicVelocityCfg(**saved["cfg"])
-  cfg.device = device
-  cfg.use_cuda_graph = False
-  cfg.compile = False
-  cfg.compile_world_model = False
-  return cfg
-
-
 def main() -> None:
   args = tyro.cli(EvalVelocityArgs)
   configure_torch_backends()
-  run_dir = Path(args.checkpoint)
-  if run_dir.name == "actor.pt":
-    run_dir = run_dir.parent
+  run_dir = resolve_run_dir(args.checkpoint)
   cfg = load_velocity_cfg(run_dir, args.device)
   extra = cfg.extra
   ranges = {
