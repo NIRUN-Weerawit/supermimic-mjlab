@@ -21,9 +21,10 @@ from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
 from mjlab.utils.torch import configure_torch_backends
 
 from supermimic.algo.representation import decompose_full_state
-from supermimic.algo.velocity_trainer import SuperMimicVelocityTrainer
 from supermimic.config.g1.velocity_env_cfgs import unitree_g1_velocity_env_cfg
 from supermimic.runners.velocity_policy import (
+  VelocityPolicy,
+  build_velocity_trainer,
   load_velocity_cfg,
   resolve_run_dir,
   reward_cfg_from_checkpoint,
@@ -67,12 +68,14 @@ def main() -> None:
   )
   env_cfg.episode_length_s = args.steps * env_cfg.decimation * env_cfg.sim.mujoco.timestep
   env = ManagerBasedRlEnv(env_cfg, device=args.device)
-  trainer = SuperMimicVelocityTrainer(env, cfg, log_dir="/tmp/supermimic_velocity_eval")
-  trainer.load(run_dir)
-  actor = trainer.actor_critic
-  actor.eval()
+  trainer = build_velocity_trainer(
+    env, run_dir, cfg, log_dir="/tmp/supermimic_velocity_eval"
+  )
+  # Same actor input as training: the env's proprio group (with the env's own
+  # last action, zeroed on reset) or the rep state.
+  policy = VelocityPolicy(trainer)
 
-  env.reset()
+  obs, _ = env.reset()
   n = args.num_envs
   lin_sq = torch.zeros(n, device=trainer.device)
   yaw_sq = torch.zeros(n, device=trainer.device)
@@ -82,15 +85,14 @@ def main() -> None:
   for _ in range(args.steps):
     state = trainer.extractor.state()
     command = trainer.current_command().clone()
-    with torch.no_grad():
-      action = actor.act(trainer.observation(state), command)
+    action = policy(obs)
     _, root_quat, _, lin_w, ang_w, _ = decompose_full_state(state, trainer.spec.num_joints)
     lin_h = quat_apply_inverse(yaw_quat(root_quat), lin_w)
     alive = ~fell
     lin_sq += alive * torch.sum((lin_h[:, :2] - command[:, :2]) ** 2, dim=-1)
     yaw_sq += alive * (ang_w[:, 2] - command[:, 2]) ** 2
     alive_steps += alive
-    _, reward, terminated, _, _ = env.step(action)
+    obs, reward, terminated, _, _ = env.step(action)
     reward_sum += alive * reward
     fell |= terminated
 
