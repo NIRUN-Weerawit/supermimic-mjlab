@@ -302,3 +302,25 @@ def test_deduper_accepts_restarted_frame_index():
   assert [f.frame_index for f in d.filter(frames([0, 1, 2, 3, 4]))] == [0, 1, 2, 3, 4]
   assert d.restarts == 1
   assert [f.frame_index for f in d.filter(frames([2, 3, 4, 5, 6]))] == [5, 6]
+
+
+def test_retargeter_escapes_joint_limit_corner():
+  # A warm start pinned against three joint limits used to stay there forever.
+  stuck = {
+    "right_shoulder_pitch_joint": -3.09,
+    "right_shoulder_roll_joint": -2.25,
+    "right_shoulder_yaw_joint": 2.61,
+  }
+  frame = _frame(np.zeros((21, 3)), _skeleton())
+  fresh = SmplToG1Retargeter()
+  q_ref = fresh.solve(frame)
+  rt = SmplToG1Retargeter()
+  rt.solve(frame)
+  for name, value in stuck.items():
+    rt.q[rt.joint_names.index(name)] = value
+  for _ in range(rt.cfg.reseed_period):  # escapes within one reseed period
+    q = rt.solve(frame)
+  assert rt.reseeds == 1
+  assert rt.last_residual["rot_max_rad"] < rt.cfg.reseed_threshold
+  ids = [rt.joint_names.index(n) for n in stuck]
+  assert np.allclose(q[ids], q_ref[ids], atol=0.05)

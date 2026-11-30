@@ -103,6 +103,20 @@ class RetargetCfg:
   """Weight of the pull towards the previous solution (per joint, rad^-2)."""
   limit_margin: float = 0.0
   """Radians kept clear of each joint limit."""
+  reseed_threshold: float = 0.8
+  """Worst segment orientation error (rad) above which the warm-started
+  solution counts as stuck (e.g. a chain pinned against joint limits); the
+  frame is then also solved from the neutral pose and the better fit kept.
+  Healthy tracking on the recorded episodes stays below ~0.55."""
+  reseed_interval: int = 10
+  """Minimum frames between reseed attempts while the fit is bad."""
+  reseed_period: int = 25
+  """Also try a fresh solve this often (frames) regardless: a chain stuck in
+  a joint-limit corner can still fit fairly well (e.g. an arm held out
+  sideways), below ``reseed_threshold``, while being a useless reference."""
+  reseed_margin: float = 0.05
+  """A fresh solution replaces the warm one only if its worst orientation
+  error is lower by this much (rad), so healthy tracking never jumps."""
   orientation_targets: tuple[tuple[str, int, float], ...] = ORIENTATION_TARGETS
   limb_targets: tuple[tuple[str, str, int, int, int, float], ...] = LIMB_TARGETS
   t_pose: dict[str, float] = field(default_factory=lambda: dict(G1_T_POSE))
@@ -170,6 +184,8 @@ class SmplToG1Retargeter:
     self._jacp2 = np.zeros((3, m.nv))
     self.q = np.zeros(self.num_joints)
     self._initialized = False
+    self._since_reseed = self.cfg.reseed_interval
+    self.reseeds = 0
     self.skeleton: SmplSkeleton | None = None
     self._limb_scale: dict[str, float] | None = None
     self.last_residual: dict[str, float] = {}
@@ -197,6 +213,9 @@ class SmplToG1Retargeter:
   def reset(self, q: np.ndarray | None = None) -> None:
     self.q = np.zeros(self.num_joints) if q is None else np.asarray(q, float).copy()
     self._initialized = q is not None
+    self._since_reseed = self.cfg.reseed_interval
+    self.reseeds = 0
+    """Times a stuck warm-started solution was replaced by a fresh solve."""
 
   # -------------------------------------------------------------- kinematics
   def _fk(self, q: np.ndarray) -> None:
@@ -235,11 +254,40 @@ class SmplToG1Retargeter:
       for a, b, j0, _j1, j2, w, tip in self._limbs:
         targets_vec.append((a, b, self._limb_scale[tip] * (joints[j2] - joints[j0]), w))
 
-    iters = self.cfg.iterations if self._initialized else self.cfg.first_frame_iterations
-    q_prev = self.q.copy()
-    q = self.q.copy()
+    if not self._initialized:
+      q = self._iterate(self.q, self.q, self.cfg.first_frame_iterations, 0.0, targets_rot, targets_vec)
+      res = self._residual(q, targets_rot, targets_vec)
+    else:
+      q = self._iterate(
+        self.q, self.q, self.cfg.iterations, self.cfg.smoothness, targets_rot, targets_vec
+      )
+      res = self._residual(q, targets_rot, targets_vec)
+      self._since_reseed += 1
+      bad_fit = res["rot_max_rad"] > self.cfg.reseed_threshold
+      if (bad_fit and self._since_reseed >= self.cfg.reseed_interval) or (
+        self._since_reseed >= self.cfg.reseed_period
+      ):
+        # Warm starts cannot leave a local minimum where joints sit clipped
+        # at their limits; solve this frame from scratch and keep it if it
+        # fits clearly better.
+        self._since_reseed = 0
+        zero = np.zeros(self.num_joints)
+        q2 = self._iterate(zero, zero, self.cfg.first_frame_iterations, 0.0, targets_rot, targets_vec)
+        res2 = self._residual(q2, targets_rot, targets_vec)
+        if res2["rot_max_rad"] < res["rot_max_rad"] - self.cfg.reseed_margin:
+          q, res = q2, res2
+          self.reseeds += 1
+
+    self.q = q
+    self._initialized = True
+    self.last_residual = res
+    return q.copy()
+
+  def _iterate(self, q0, q_prev, iters, reg, targets_rot, targets_vec) -> np.ndarray:
+    """Damped Gauss-Newton steps from ``q0``, pulled towards ``q_prev``."""
+    q = np.asarray(q0, float).copy()
+    q_prev = np.asarray(q_prev, float)
     nj = self.num_joints
-    reg = self.cfg.smoothness if self._initialized else 0.0
     for _ in range(iters):
       self._fk(q)
       h = np.zeros((nj, nj))
@@ -262,13 +310,9 @@ class SmplToG1Retargeter:
       h[np.diag_indices(nj)] += self.cfg.damping + reg
       g += reg * (q_prev - q)
       q = np.clip(q + np.linalg.solve(h, g), self.lower, self.upper)
+    return q
 
-    self.q = q
-    self._initialized = True
-    self._record_residual(q, targets_rot, targets_vec)
-    return q.copy()
-
-  def _record_residual(self, q, targets_rot, targets_vec) -> None:
+  def _residual(self, q, targets_rot, targets_vec) -> dict[str, float]:
     self._fk(q)
     rot_err = [
       float(np.linalg.norm(_rotvec(r @ self.data.xmat[bid].reshape(3, 3).T)))
@@ -278,7 +322,7 @@ class SmplToG1Retargeter:
       float(np.linalg.norm(v - (self.data.xpos[b] - self.data.xpos[a])))
       for a, b, v, _ in targets_vec
     ]
-    self.last_residual = {
+    return {
       "rot_mean_rad": float(np.mean(rot_err)),
       "rot_max_rad": float(np.max(rot_err)),
       "limb_mean_m": float(np.mean(vec_err)) if vec_err else 0.0,
