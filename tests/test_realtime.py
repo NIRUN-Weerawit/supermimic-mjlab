@@ -324,3 +324,31 @@ def test_retargeter_escapes_joint_limit_corner():
   assert rt.last_residual["rot_max_rad"] < rt.cfg.reseed_threshold
   ids = [rt.joint_names.index(n) for n in stuck]
   assert np.allclose(q[ids], q_ref[ids], atol=0.05)
+
+
+def test_world_motion_grounds_feet_and_keeps_jumps():
+  from supermimic.realtime.world import WorldMotionCfg, build_world_motion, foot_metrics
+
+  sk = _skeleton()
+  n = 120
+  pose = np.zeros((n, 21, 3))
+  joints = np.stack([sk.joint_positions(p) for p in pose])
+  quat = np.tile([1.0, 0.0, 0.0, 0.0], (n, 1))
+  pelvis = np.tile([0.3, -0.2, -0.5], (n, 1))
+  bump = np.zeros(n)
+  bump[50:70] = 0.10 * np.sin(np.linspace(0, np.pi, 20))  # 10 cm hop
+  pelvis[:, 2] += bump
+  # 20 cm drift with the feet planted (no steps): foot sliding, not walking.
+  pelvis[:, 0] += np.linspace(0.0, 0.2, n)
+  rt = SmplToG1Retargeter()
+  wm = build_world_motion(pose, joints, quat, pelvis, np.arange(n) * 0.02, rt=rt)
+  m = foot_metrics(rt, wm.root_pos, wm.root_quat, wm.joint_pos)
+  assert m["penetration_max_m"] < 1e-6
+  assert abs(m["lowest_sole_median_m"]) < 0.005  # standing feet on the ground
+  assert m["root_z_range_m"] == pytest.approx(wm.scale * 0.10, abs=0.01)  # hop kept
+  assert m["root_xy_travel_m"] < 0.05  # planted feet pinned: the slide is removed
+
+  free = build_world_motion(
+    pose, joints, quat, pelvis, np.arange(n) * 0.02, rt=rt, cfg=WorldMotionCfg(pin_feet=False)
+  )
+  assert np.ptp(free.root_pos[:, 0]) == pytest.approx(free.scale * 0.2, abs=0.01)

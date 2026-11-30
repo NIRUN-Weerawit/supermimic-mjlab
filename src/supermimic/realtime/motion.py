@@ -32,11 +32,15 @@ def angular_velocity(quat_wxyz: np.ndarray, dt: float) -> np.ndarray:
   return out
 
 
-def write_motion(path: Path, rt: SmplToG1Retargeter, joint_pos, anchor_quat) -> None:
+def write_motion(
+  path: Path, rt: SmplToG1Retargeter, joint_pos, anchor_quat, root_pos=None
+) -> None:
   """Save ``(T, J)`` joint angles (MJCF order) + ``(T, 4)`` pelvis quats.
 
-  The pelvis stays at x = y = 0; its height puts the lower ankle at the G1's
-  standing ankle height.
+  With ``root_pos`` (``(T, 3)``, e.g. from ``world.build_world_motion``) the
+  pelvis follows it.  Without, the pelvis stays at x = y = 0 and its height
+  puts the lower ankle at the G1's standing ankle height (captures that have
+  no pelvis position).
   """
   m, d = rt.model, rt.data
   ankle_ids = [m.body("left_ankle_roll_link").id, m.body("right_ankle_roll_link").id]
@@ -48,13 +52,15 @@ def write_motion(path: Path, rt: SmplToG1Retargeter, joint_pos, anchor_quat) -> 
 
   names = [m.body(i).name for i in range(1, m.nbody)]
   body_pos, body_quat = [], []
-  for q, quat in zip(joint_pos, anchor_quat, strict=True):
-    d.qpos[:3] = 0.0
+  roots = [None] * len(joint_pos) if root_pos is None else list(root_pos)
+  for q, quat, root in zip(joint_pos, anchor_quat, roots, strict=True):
+    d.qpos[:3] = 0.0 if root is None else root
     d.qpos[3:7] = quat
     d.qpos[rt._qadr] = q
     mujoco.mj_kinematics(m, d)
-    d.qpos[2] = ankle_height - float(d.xpos[ankle_ids, 2].min())
-    mujoco.mj_kinematics(m, d)
+    if root is None:
+      d.qpos[2] = ankle_height - float(d.xpos[ankle_ids, 2].min())
+      mujoco.mj_kinematics(m, d)
     body_pos.append(d.xpos[1:].copy())
     body_quat.append(d.xquat[1:].copy())
   body_pos = np.stack(body_pos)
