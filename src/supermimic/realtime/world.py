@@ -41,8 +41,13 @@ _G1_FOOT_BODY = {"left": "left_ankle_roll_link", "right": "right_ankle_roll_link
 @dataclass
 class WorldMotionCfg:
   dt: float = 0.02
-  floor_percentile: float = 2.0
-  """Per-foot resting height = this percentile of the foot's height."""
+  floor_percentile: float = 50.0
+  """Floor = this percentile of the lower foot's height over the capture.
+
+  The median is robust: at least one foot is down most of the time in
+  standing, squatting and walking, while PICO body tracking sinks the feet
+  4-6 cm below the real floor during deep knee bends (a low percentile would
+  follow those dips and leave standing frames hovering)."""
   contact_height: float = 0.03
   """Human foot counts as planted below this height above its rest (m)..."""
   contact_speed: float = 0.25
@@ -119,7 +124,7 @@ def build_world_motion(
   # --- human: world joints, per-foot rest level, heights and contacts ------
   world = _human_world_joints(smpl_pose, smpl_joints, body_quat_w, pelvis_pos_w)
   foot_z = np.stack([world[:, list(j), 2].min(1) for j in _FEET.values()], 1)
-  rest = np.percentile(foot_z, cfg.floor_percentile, axis=0)
+  rest = np.full(2, np.percentile(foot_z.min(1), cfg.floor_percentile))  # one floor
   height = np.maximum(foot_z - rest, 0.0)  # (N, 2), landing dips clamped
   foot_xy = np.stack([world[:, j[0], :2] for j in _FEET.values()], 1)  # ankles
 
