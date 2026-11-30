@@ -96,6 +96,38 @@ def frames_from_fields(fields: dict[str, np.ndarray]) -> list[SmplFrame]:
   ]
 
 
+class FrameDeduper:
+  """Drop frames already delivered by an earlier (overlapping) message window.
+
+  The streamer restarts ``frame_index`` at 0 whenever it re-enters POSE mode,
+  so an index far below the last one seen is a restart, not a duplicate.
+  """
+
+  def __init__(self, restart_slack: int = 50) -> None:
+    self.restart_slack = restart_slack
+    """Indices more than this far behind the last one mean a restart (the
+    window overlap is only ``num_frames_to_send`` = 5)."""
+    self._last_index: int | None = None
+    self.restarts = 0
+
+  def filter(self, frames: list[SmplFrame]) -> list[SmplFrame]:
+    new: list[SmplFrame] = []
+    for frame in frames:
+      idx = frame.frame_index
+      if idx is None or self._last_index is None:
+        fresh = True
+      elif idx < self._last_index - self.restart_slack:
+        self.restarts += 1
+        fresh = True
+      else:
+        fresh = idx > self._last_index
+      if fresh:
+        new.append(frame)
+        if idx is not None:
+          self._last_index = idx
+    return new
+
+
 class ZmqPoseSubscriber:
   """Non-blocking subscriber to the PICO streamer (default port 5556)."""
 
@@ -110,7 +142,7 @@ class ZmqPoseSubscriber:
     self._sock.setsockopt(zmq.SUBSCRIBE, topic.encode("utf-8"))
     self._sock.connect(endpoint)
     self._decoder = PoseMessageDecoder(topic)
-    self._last_index: int | None = None
+    self.dedupe = FrameDeduper()
 
   def poll(self) -> list[SmplFrame]:
     """Drain pending messages; return frames not seen before, oldest first."""
@@ -120,15 +152,7 @@ class ZmqPoseSubscriber:
         msg = self._sock.recv(flags=self._zmq.NOBLOCK)
       except self._zmq.Again:
         break
-      for frame in frames_from_fields(self._decoder.decode(msg)):
-        if frame.frame_index is None or self._last_index is None:
-          fresh = True
-        else:
-          fresh = frame.frame_index > self._last_index
-        if fresh:
-          new.append(frame)
-          if frame.frame_index is not None:
-            self._last_index = frame.frame_index
+      new.extend(self.dedupe.filter(frames_from_fields(self._decoder.decode(msg))))
     return new
 
   def close(self) -> None:

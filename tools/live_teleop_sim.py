@@ -197,6 +197,7 @@ class LivePolicy:
     self._first = True
     self._err_sum = 0.0
     self._err_n = 0
+    self._win_err = [0.0, 0]  # since the last status line
     self._targets: list[np.ndarray] = []
     self.trace: dict[str, list] = {"t": [], "q": [], "target": []}
     self._last_print = time.monotonic()
@@ -240,8 +241,11 @@ class LivePolicy:
     if self.live.engaged:
       target = self.live.buffer.window()["joint_pos"][self.current_slot]
       q = self.robot.data.joint_pos[0].cpu().numpy()
-      self._err_sum += float(np.abs(q - target).mean())
+      err = float(np.abs(q - target).mean())
+      self._err_sum += err
       self._err_n += 1
+      self._win_err[0] += err
+      self._win_err[1] += 1
       self._targets.append(target)
       self.trace["t"].append(now)
       self.trace["q"].append(q)
@@ -275,10 +279,15 @@ class LivePolicy:
     self._last_print = t
     s = self.summary()
     status = "LIVE" if s["engaged"] else "waiting for stream"
+    recent = self._win_err[0] / max(self._win_err[1], 1)
+    self._win_err = [0.0, 0]
+    hint = ""
+    if s["engaged"] and self.live.staleness > 2.0:
+      hint = "  <- no frames: is the streamer still in POSE mode?"
     print(
       f"[{status}] t={s['sim_seconds']:.1f}s frames={s['frames_in']} "
-      f"stale={self.live.staleness:.2f}s joint_err={s['mean_abs_joint_error_rad']:.3f} "
-      f"falls={s['falls']}",
+      f"stale={self.live.staleness:.2f}s joint_err={recent:.3f} (mean {s['mean_abs_joint_error_rad']:.3f}) "
+      f"falls={s['falls']}{hint}",
       flush=True,
     )
 

@@ -285,3 +285,20 @@ def test_replay_source_releases_on_consumer_clock(tmp_path):
   assert src.poll(5.0) == []  # starts the clock: frames from t = 6.0
   assert len(src.poll(6.05)) == 3  # t = 0, 0.02, 0.04
   assert len(src.poll(100.0)) == 7 and src.finished
+
+
+def test_deduper_accepts_restarted_frame_index():
+  from supermimic.realtime.stream import FrameDeduper
+
+  def frames(idx):
+    return [SmplFrame(0.0, np.zeros((21, 3)), np.array([1.0, 0, 0, 0]), frame_index=i) for i in idx]
+
+  d = FrameDeduper()
+  assert [f.frame_index for f in d.filter(frames([0, 1, 2, 3, 4]))] == [0, 1, 2, 3, 4]
+  # Overlapping window: only the new frame passes.
+  assert [f.frame_index for f in d.filter(frames([1, 2, 3, 4, 5]))] == [5]
+  d.filter(frames(range(1996, 2008)))
+  # Streamer re-entered POSE mode: frame_index restarts at 0.
+  assert [f.frame_index for f in d.filter(frames([0, 1, 2, 3, 4]))] == [0, 1, 2, 3, 4]
+  assert d.restarts == 1
+  assert [f.frame_index for f in d.filter(frames([2, 3, 4, 5, 6]))] == [5, 6]
