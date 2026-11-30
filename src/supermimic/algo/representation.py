@@ -219,6 +219,17 @@ class GenCoordRepresentation(nn.Module):
   # ------------------------------------------------------------------
   # rep + aux -> full (for FK / reward)
   # ------------------------------------------------------------------
+  @property
+  def proprio_noise_half_widths(self) -> dict[str, float]:
+    """Noise half-widths in layout order; a task may set its own per instance."""
+    return getattr(self, "_proprio_noise_half_widths", PROPRIO_NOISE_HALF_WIDTHS)
+
+  @proprio_noise_half_widths.setter
+  def proprio_noise_half_widths(self, value: dict[str, float]) -> None:
+    if list(value) != list(PROPRIO_NOISE_HALF_WIDTHS):
+      raise ValueError(f"Expected keys {list(PROPRIO_NOISE_HALF_WIDTHS)} in order")
+    self._proprio_noise_half_widths = dict(value)
+
   def proprio_term_widths(self, num_actions: int) -> list[int]:
     """Widths of the proprio terms, in layout order."""
     return [3, 3, self.num_joints, self.num_joints, num_actions]
@@ -231,7 +242,7 @@ class GenCoordRepresentation(nn.Module):
   ) -> torch.Tensor:
     """Per-dim uniform-noise half-widths matching the proprio layout."""
     widths = self.proprio_term_widths(num_actions)
-    halves = PROPRIO_NOISE_HALF_WIDTHS.values()
+    halves = self.proprio_noise_half_widths.values()
     return torch.cat(
       [torch.full((w,), h, device=device) for w, h in zip(widths, halves)]
     )

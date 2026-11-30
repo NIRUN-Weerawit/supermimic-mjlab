@@ -39,17 +39,14 @@ from typing import Literal
 
 import tyro
 
-from supermimic.config.g1.velocity_env_cfgs import (
-  VELOCITY_COMMAND_NAME,
-  unitree_g1_velocity_env_cfg,
-)
+from supermimic.config.g1.velocity_env_cfgs import VELOCITY_COMMAND_NAME
 from supermimic.runners.velocity_policy import (
   VelocityPolicy,
   build_velocity_trainer,
   command_ranges,
   load_velocity_cfg,
+  make_velocity_env_cfg,
   resolve_run_dir,
-  reward_cfg_from_checkpoint,
 )
 
 ViewerChoice = Literal["auto", "native", "viser"]
@@ -146,19 +143,28 @@ def main() -> None:
   run_dir = resolve_run_dir(args.checkpoint)
   cfg = load_velocity_cfg(run_dir, args.device)
   ranges = command_ranges(cfg)
-  env_cfg = unitree_g1_velocity_env_cfg(
+  env_cfg = make_velocity_env_cfg(
+    cfg,
     num_envs=args.num_envs,
     play=True,
-    rel_standing_envs=float(cfg.extra.get("rel_standing_envs", 0.1))
-    if args.random_commands
-    else 0.0,
-    reward=reward_cfg_from_checkpoint(cfg),
-    **ranges,
+    ranges=ranges,
+    rel_standing_envs=None if args.random_commands else 0.0,
+    random_commands=args.random_commands,
   )
+  full_terminations = dict(env_cfg.terminations)
   if args.no_terminations:
-    env_cfg.terminations = {k: v for k, v in env_cfg.terminations.items() if k != "fall"}
+    env_cfg.terminations = {
+      k: v for k, v in env_cfg.terminations.items() if k not in ("fall", "fell_over")
+    }
   env = ManagerBasedRlEnv(env_cfg, device=args.device)
-  trainer = build_velocity_trainer(env, run_dir, cfg)
+  # The trainer reads the fall thresholds from env.cfg; show it the full set
+  # while it is built, then restore the env's own (fall-free) config.
+  kept = env.cfg.terminations
+  env.cfg.terminations = full_terminations
+  try:
+    trainer = build_velocity_trainer(env, run_dir, cfg)
+  finally:
+    env.cfg.terminations = kept
   manual = None if args.random_commands else clamp_command(args.command, ranges)
   policy = VelocityPolicy(trainer, manual_command=manual)
   print(

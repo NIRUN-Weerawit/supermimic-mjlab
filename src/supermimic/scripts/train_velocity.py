@@ -70,9 +70,11 @@ def resolve_reward(args: TrainVelocityArgs) -> VelocityRewardCfg:
       k: v for k, v in asdict(reward).items()
       if k not in ("posture_weight", "foot_slip_weight", "energy_weight")
     })
+  if args.resume is not None:
+    resumed = load_velocity_cfg(args.resume, "cpu", expected_task="velocity")
   if args.resume is not None and not args.override_reward:
     # The critic and policy were trained on the checkpoint's reward; keep it.
-    saved = reward_cfg_from_checkpoint(load_velocity_cfg(args.resume, "cpu"))
+    saved = reward_cfg_from_checkpoint(resumed)
     if saved != reward:
       print(
         "[INFO] Resuming with the reward stored in the checkpoint; the --reward.* / "

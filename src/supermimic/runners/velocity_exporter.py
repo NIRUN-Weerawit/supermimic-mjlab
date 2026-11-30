@@ -73,6 +73,92 @@ PROPRIO_TERMS = (
 )
 
 
+#: unitree_rl_mjlab ``Unitree-G1-Flat`` actor layout (deploy.yaml order), used
+#: for PPO-style checkpoints so the graph drops into Unitree's controller.
+UNITREE_PPO_TERMS = (
+  ("base_ang_vel", 3, "pelvis gyro (root angular velocity in the root frame), rad/s"),
+  ("projected_gravity", 3, "R_root^T @ [0,0,-1]"),
+  ("command", 3, "[vx, vy, wz]: root-frame velocity command, m/s and rad/s"),
+  (
+    "phase",
+    2,
+    ("[sin 2πφ, cos 2πφ], φ = (k·control_dt mod 0.6) / 0.6 with k the control "
+    "steps since the episode/controller start; both zero while ‖command‖₂ < 0.1"),
+  ),
+  ("joint_pos_rel", "J", "joint angle minus `default_joint_pos`, rad (no bias)"),
+  ("joint_vel", "J", "joint velocities, rad/s"),
+  ("last_action", "J", "the previous raw policy output (zeros at start)"),
+)
+
+
+class VelocityPPOActorOnnx(nn.Module):
+  """Unitree-layout ``obs (98) -> action`` for a PPO-style velocity actor.
+
+  Reorders ``[ω, g, c, phase, q, q̇, a]`` into the actor's proprio
+  ``[g, ω, q, q̇, a]`` and goal ``[c, phase]``; normalizers baked in.
+  """
+
+  def __init__(self, actor: ActorCritic, num_joints: int) -> None:
+    super().__init__()
+    self.obs_norm = actor.obs_norm
+    self.goal_norm = actor.goal_norm
+    self.encoder = actor.encoder
+    self.decoder = actor.decoder
+    self.j = num_joints
+
+  def forward(self, x: torch.Tensor) -> torch.Tensor:
+    j = self.j
+    ang, grav, cmd, phase = x[..., 0:3], x[..., 3:6], x[..., 6:9], x[..., 9:11]
+    rest = x[..., 11 : 11 + 3 * j]
+    obs = torch.cat([grav, ang, rest], dim=-1)
+    goal = torch.cat([cmd, phase], dim=-1)
+    z = torch.tanh(self.encoder(self.goal_norm(goal)))
+    return self.decoder(torch.cat([z, self.obs_norm(obs)], dim=-1))
+
+
+def unitree_ppo_observation(
+  root_quat_w: np.ndarray,
+  root_ang_vel_w: np.ndarray,
+  joint_pos: np.ndarray,
+  joint_vel: np.ndarray,
+  default_joint_pos: np.ndarray,
+  last_action: np.ndarray,
+  command: np.ndarray,
+  steps: np.ndarray,
+  control_dt: float = 0.02,
+  period: float = 0.6,
+) -> np.ndarray:
+  """Reference implementation of the 98-dim Unitree-layout input, from
+  ``policy.json`` (pure numpy; quaternions ``(w, x, y, z)``, batched)."""
+  w, x, y, z = (root_quat_w[:, i] for i in range(4))
+  r = np.stack(
+    [
+      np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+      np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+      np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1),
+    ],
+    axis=-2,
+  )
+  to_body = np.swapaxes(r, -1, -2)
+  down = np.broadcast_to(np.array([0.0, 0.0, -1.0]), root_ang_vel_w.shape)
+  rot = lambda v: np.einsum("bij,bj->bi", to_body, v)
+  phi = 2 * np.pi * (np.mod(steps * control_dt, period) / period)
+  phase = np.stack([np.sin(phi), np.cos(phi)], -1)
+  phase = phase * (np.linalg.norm(command, axis=-1) >= 0.1)[:, None]
+  return np.concatenate(
+    [
+      rot(root_ang_vel_w),
+      rot(down),
+      command,
+      phase,
+      joint_pos - default_joint_pos,
+      joint_vel,
+      last_action,
+    ],
+    axis=-1,
+  ).astype(np.float32)
+
+
 class VelocityActorOnnx(nn.Module):
   """``[obs | command] -> action`` with the normalizers baked in."""
 
@@ -92,7 +178,11 @@ class VelocityActorOnnx(nn.Module):
 
 
 def observation_layout(actor_obs_mode: str, num_joints: int) -> list[dict[str, Any]]:
-  terms = REP_STATE_TERMS if actor_obs_mode == "rep_state" else PROPRIO_TERMS
+  terms = {
+    "rep_state": REP_STATE_TERMS,
+    "proprio": PROPRIO_TERMS,
+    "unitree_ppo": UNITREE_PPO_TERMS,
+  }[actor_obs_mode]
   layout, start = [], 0
   for name, width, how in terms:
     w = num_joints if width == "J" else int(width)
@@ -188,10 +278,20 @@ def export_velocity_onnx(
   filename: str = "policy.onnx",
   opset: int = 18,
   verify: bool = True,
+  layout: str = "supermimic",
 ) -> Path:
-  """Write ``policy.onnx`` and ``policy.json`` into ``out_dir``."""
+  """Write ``policy.onnx`` and ``policy.json`` into ``out_dir``.
+
+  ``layout="unitree"`` (PPO-style checkpoints) exports the 98-dim
+  unitree_rl_mjlab deploy layout instead of ``[observation | command]``.
+  """
   out = Path(out_dir)
   out.mkdir(parents=True, exist_ok=True)
+  if layout == "unitree":
+    return _export_unitree_layout(
+      actor, out, num_joints=num_joints, action_dim=action_dim,
+      deployment=deployment, run=run, filename=filename, opset=opset, verify=verify,
+    )
   module = VelocityActorOnnx(copy.deepcopy(actor).cpu().eval(), obs_dim).eval()
   input_dim = obs_dim + len(COMMAND_TERMS)
   onnx_path = out / filename
@@ -233,6 +333,62 @@ def export_velocity_onnx(
         "definition": "vx, vy: root velocity in the heading (yaw-only) frame, m/s; "
         "wz: world yaw rate, rad/s",
       },
+    },
+    "output": {
+      "name": "actions",
+      "dim": action_dim,
+      "to_joint_targets": "q_target = action_offset + action_scale * actions "
+      "(position targets for the PD controller, joint_names order)",
+    },
+    "deployment": deployment or {},
+    "run": run or {},
+  }
+  (out / "policy.json").write_text(json.dumps(sidecar, indent=2))
+  if verify:
+    verify_velocity_onnx(onnx_path, module, input_dim)
+  return onnx_path
+
+
+def _export_unitree_layout(
+  actor: ActorCritic,
+  out: Path,
+  *,
+  num_joints: int,
+  action_dim: int,
+  deployment: dict[str, Any] | None,
+  run: dict[str, Any] | None,
+  filename: str,
+  opset: int,
+  verify: bool,
+) -> Path:
+  module = VelocityPPOActorOnnx(copy.deepcopy(actor).cpu().eval(), num_joints).eval()
+  input_dim = 11 + 3 * num_joints
+  onnx_path = out / filename
+  torch.onnx.export(
+    module,
+    (torch.zeros(1, input_dim),),
+    str(onnx_path),
+    export_params=True,
+    opset_version=opset,
+    input_names=["obs"],
+    output_names=["actions"],
+    dynamic_axes={"obs": {0: "batch"}, "actions": {0: "batch"}},
+    dynamo=False,
+  )
+  sidecar = {
+    "onnx": onnx_path.name,
+    "task": "velocity_ppo_style",
+    "actor_obs_mode": "proprio",
+    "deployable_on_hardware": True,
+    "note": (
+      "unitree_rl_mjlab Unitree-G1-Flat input layout (deploy.yaml order: "
+      "base_ang_vel, projected_gravity, velocity_commands, gait_phase, "
+      "joint_pos_rel, joint_vel_rel, last_action), default pose = Unitree HOME."
+    ),
+    "input": {
+      "name": "obs",
+      "dim": input_dim,
+      "observation": {"dim": input_dim, "terms": observation_layout("unitree_ppo", num_joints)},
     },
     "output": {
       "name": "actions",

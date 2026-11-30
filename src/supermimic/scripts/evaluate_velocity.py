@@ -21,13 +21,13 @@ from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
 from mjlab.utils.torch import configure_torch_backends
 
 from supermimic.algo.representation import decompose_full_state
-from supermimic.config.g1.velocity_env_cfgs import unitree_g1_velocity_env_cfg
 from supermimic.runners.velocity_policy import (
   VelocityPolicy,
   build_velocity_trainer,
+  command_ranges,
   load_velocity_cfg,
+  make_velocity_env_cfg,
   resolve_run_dir,
-  reward_cfg_from_checkpoint,
 )
 
 
@@ -49,22 +49,18 @@ def main() -> None:
   configure_torch_backends()
   run_dir = resolve_run_dir(args.checkpoint)
   cfg = load_velocity_cfg(run_dir, args.device)
-  extra = cfg.extra
-  ranges = {
-    "lin_vel_x": tuple(extra.get("lin_vel_x", (-1.0, 1.5))),
-    "lin_vel_y": tuple(extra.get("lin_vel_y", (-0.5, 0.5))),
-    "ang_vel_z": tuple(extra.get("ang_vel_z", (-1.0, 1.0))),
-  }
-  standing = float(extra.get("rel_standing_envs", 0.1))
+  ranges = command_ranges(cfg)
+  standing = None
   if args.command is not None:
     vx, vy, wz = args.command
     ranges = {"lin_vel_x": (vx, vx), "lin_vel_y": (vy, vy), "ang_vel_z": (wz, wz)}
     standing = 0.0
-  env_cfg = unitree_g1_velocity_env_cfg(
+  env_cfg = make_velocity_env_cfg(
+    cfg,
     num_envs=args.num_envs,
+    ranges=ranges,
     rel_standing_envs=standing,
-    reward=reward_cfg_from_checkpoint(cfg),
-    **ranges,
+    random_commands=args.command is None,
   )
   env_cfg.episode_length_s = args.steps * env_cfg.decimation * env_cfg.sim.mujoco.timestep
   env = ManagerBasedRlEnv(env_cfg, device=args.device)

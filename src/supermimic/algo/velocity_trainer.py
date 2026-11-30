@@ -131,6 +131,45 @@ def reward_cfg_from_env(env: ManagerBasedRlEnv) -> VelocityRewardCfg:
 class SuperMimicVelocityTrainer(SuperMimicTrainer):
   """World-model policy optimization for a free velocity command."""
 
+  #: Width of the actor/critic goal (the command; subclasses may append more).
+  goal_dim: int = COMMAND_DIM
+  #: Width of the per-step command record kept next to the replay buffer.
+  command_record_dim: int = COMMAND_DIM
+
+  # ------------------------------------------------------------------
+  # task hooks (defaults are the plain velocity task)
+  # ------------------------------------------------------------------
+  def _reward_cfg_from_env(self, env: ManagerBasedRlEnv) -> VelocityRewardCfg:
+    return reward_cfg_from_env(env)
+
+  def _reward_constants(self, env: ManagerBasedRlEnv):
+    return velocity_reward_constants(env, self.reward_cfg)
+
+  def _tracked_body_names(self) -> tuple[str, ...]:
+    """Bodies FK must reach: torso first, then the two feet, then any extras."""
+    return (self.cfg.torso_body_name, *self.reward_constants.foot_body_names)
+
+  def _configure_representation(self) -> None:
+    """Adjust the representation (e.g. proprio noise) after it is built."""
+
+  def policy_goal(self) -> torch.Tensor:
+    """Actor/critic goal for the current simulator step."""
+    return self.current_command()
+
+  def _command_record(self) -> torch.Tensor:
+    """What is logged per step to rebuild the goal inside imagination."""
+    return self.current_command()
+
+  def _after_transition_logged(self) -> None:
+    """Called after each collect step once the transition is in the buffer."""
+
+  def _imagined_goal(
+    self, record: torch.Tensor, steps: torch.Tensor, aux: torch.Tensor
+  ) -> torch.Tensor:
+    """Goal at an imagined step from the logged record, episode step and root."""
+    del steps, aux
+    return record
+
   def __init__(
     self,
     env: ManagerBasedRlEnv,
@@ -162,13 +201,12 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       device=self.device,
     )
     self._standing_prob = float(self.velocity_command.cfg.rel_standing_envs)
-    self.reward_cfg = reward_cfg_from_env(env)
+    self.reward_cfg = self._reward_cfg_from_env(env)
     self.max_step_reward = self.reward_cfg.max_step_reward
 
     # Forward kinematics needs the torso and the feet (plus their ancestors).
-    self.reward_constants = velocity_reward_constants(env, self.reward_cfg)
-    foot_bodies = self.reward_constants.foot_body_names
-    self.spec = SuperMimicStateSpec.from_env(env, (cfg.torso_body_name, *foot_bodies))
+    self.reward_constants = self._reward_constants(env)
+    self.spec = SuperMimicStateSpec.from_env(env, self._tracked_body_names())
     self.extractor = StateExtractor(env, self.spec, torso_body_name=cfg.torso_body_name)
     self.kinematics = build_kinematics(env, self.spec)
     self.forward_kinematics = (
@@ -177,7 +215,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       else self.kinematics.forward_with_velocity
     )
     self.torso_index = int(self.spec.tracked_body_indices[0].item())
-    self.foot_indices = self.spec.tracked_body_indices[1:].clone()
+    self.foot_indices = self.spec.tracked_body_indices[1:3].clone()
 
     self.representation = GenCoordRepresentation(
       GenCoordCfg(
@@ -187,6 +225,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       ),
       default_joint_pos=self.spec.default_joint_pos,
     ).to(self.device)
+    self._configure_representation()
     self.soft_joint_pos_limits = self.spec.soft_joint_pos_limits.to(self.device)
 
     if cfg.compile and torch.cuda.is_available():
@@ -201,11 +240,11 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       if self.actor_obs_mode == "proprio"
       else self.representation.rep_state_dim
     )
-    self.actor_goal_dim = COMMAND_DIM
+    self.actor_goal_dim = self.goal_dim
     # Base-class ``initialize`` fills this single-frame observation history.
     self.history_len = 1
     self.history = torch.zeros(env.num_envs, 1, self.obs_dim, device=self.device)
-    self.wm_goal_dim = COMMAND_DIM
+    self.wm_goal_dim = self.goal_dim
 
     self.buffer = ReplayBuffer(
       num_envs=env.num_envs,
@@ -218,7 +257,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
     # The buffer has no goal column (the world model is goal-agnostic); the
     # command active at each logged step lives alongside it, same indexing.
     self.command_buffer = torch.zeros(
-      env.num_envs, cfg.buffer_steps, COMMAND_DIM, device=self.device
+      env.num_envs, cfg.buffer_steps, self.command_record_dim, device=self.device
     )
 
     raw_scale = env.action_manager.get_term("joint_pos").scale
@@ -256,8 +295,8 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
     self.actor_critic = ActorCritic(
       ActorCriticCfg(
         obs_dim=self.obs_dim,
-        goal_dim=COMMAND_DIM,
-        wm_goal_dim=COMMAND_DIM,
+        goal_dim=self.goal_dim,
+        wm_goal_dim=self.goal_dim,
         rep_state_dim=self.representation.rep_state_dim,
         context_dim=self.spec.context_dim,
         action_dim=self.spec.action_dim,
@@ -389,8 +428,11 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
         else self.observation(state)
       )
       command = self.current_command().clone()
-      self.actor_critic.update_normalizers(obs, command)
-      action = self.actor_critic.act(obs, command)
+      goal = self.policy_goal().clone()
+      record = self._command_record().clone()
+      time_steps = self.env.episode_length_buf.clone()
+      self.actor_critic.update_normalizers(obs, goal)
+      action = self.actor_critic.act(obs, goal)
       noise = torch.randn(
         action.shape, generator=self._rng, device=self.device, dtype=action.dtype
       )
@@ -409,7 +451,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       if episode_extras:
         self._ep_extras.append(episode_extras)
       done = terminated | truncated
-      self.command_buffer[env_ids, self.buffer.ptr] = command
+      self.command_buffer[env_ids, self.buffer.ptr] = record
       self.buffer.add(
         state,
         noisy_action,
@@ -417,9 +459,10 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
         done,
         context,
         zeros_long,
-        zeros_long,
+        time_steps,
         terminated=terminated,
       )
+      self._after_transition_logged()
       self.env_steps += self.env.num_envs
       rollout_rewards.append(reward.mean())
       done_count += int(done.sum().item())
@@ -477,8 +520,14 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
     prev_action: torch.Tensor,
     context: torch.Tensor,
     command: torch.Tensor,
+    steps: torch.Tensor,
   ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """One imagined step: dynamics → FK → reward → soft fall."""
+    """One imagined step: dynamics → FK → reward → soft fall.
+
+    ``command`` is the goal of this step (the plain command here) and
+    ``steps`` the episode step of the current state; unused by this task.
+    """
+    del steps
     next_aux, next_rep = self.world_model(aux, rep, action, context)
     full_state = self.representation.reconstruct_full_state(next_aux, next_rep)
     root_pos, root_quat, joint_pos, root_lin_vel, root_ang_vel, joint_vel = (
@@ -531,6 +580,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       "context": starts["context"],
       "prev_action": starts["prev_action"],
       "command": command,
+      "steps": starts["time_steps"],
     }
 
   def _policy_update_from(
@@ -550,7 +600,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
     all_rewards: list[list[torch.Tensor]] = []
     all_terms: list[list[torch.Tensor]] = []
     all_contexts: list[torch.Tensor] = []
-    all_commands: list[torch.Tensor] = []
+    all_commands: list[list[torch.Tensor]] = []
     objective_acc = state_in.new_zeros(())
     reward_acc = state_in.new_zeros(())
     term_acc = state_in.new_zeros(())
@@ -562,25 +612,32 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       state = state_in[start_index:end_index]
       context = inputs["context"][start_index:end_index]
       prev_action = inputs["prev_action"][start_index:end_index]
-      command = inputs["command"][start_index:end_index]
+      record = inputs["command"][start_index:end_index]
+      steps = inputs["steps"][start_index:end_index]
       rep = self.representation.represent(state)
       aux = self.representation.extract_aux_state(state)
       obs = self._imagined_obs(rep, prev_action)
 
       chunk_rep: list[torch.Tensor] = [rep]
+      chunk_goals: list[torch.Tensor] = []
       chunk_rewards: list[torch.Tensor] = []
       chunk_terms: list[torch.Tensor] = []
       for _t in range(cfg.horizon):
+        command = self._imagined_goal(record, steps, aux)
+        chunk_goals.append(command)
         action = self._rollout_act(obs, command)
         next_aux, next_rep, reward, term_prob = self._imagine_step(
-          aux, rep, action, prev_action, context, command
+          aux, rep, action, prev_action, context, command, steps
         )
         chunk_rewards.append(reward)
         chunk_terms.append(term_prob)
         chunk_rep.append(next_rep)
         aux, rep = next_aux, next_rep
         prev_action = action
+        steps = steps + 1
         obs = self._imagined_obs(next_rep, action)
+      command = self._imagined_goal(record, steps, aux)
+      chunk_goals.append(command)
 
       reward_sum = torch.zeros_like(chunk_rewards[0])
       survival = torch.ones_like(chunk_rewards[0])
@@ -603,7 +660,7 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       all_rewards.append([r.detach() for r in chunk_rewards])
       all_terms.append([d.detach() for d in chunk_terms])
       all_contexts.append(context.detach())
-      all_commands.append(command.detach())
+      all_commands.append([g.detach() for g in chunk_goals])
 
     torch.nn.utils.clip_grad_norm_(self.actor_params, cfg.grad_clip)
     for p in self.actor_params:
@@ -624,11 +681,11 @@ class SuperMimicVelocityTrainer(SuperMimicTrainer):
       torch.cat([c[i] for c in all_terms], dim=0) for i in range(cfg.horizon)
     ]
     context = torch.cat(all_contexts, dim=0)
-    commands = torch.cat(all_commands, dim=0)
+    goals = [
+      torch.cat([c[i] for c in all_commands], dim=0) for i in range(cfg.horizon + 1)
+    ]
     if self.policy_mode == "actor-critic":
-      critic_loss = self._critic_fit_from(
-        reps, [commands] * (cfg.horizon + 1), rewards, term_probs, context
-      )
+      critic_loss = self._critic_fit_from(reps, goals, rewards, term_probs, context)
     else:
       critic_loss = state_in.new_zeros(())
     return {

@@ -26,6 +26,9 @@ class ReplayBuffer:
     self.terminations = torch.zeros(
       num_envs, capacity, dtype=torch.bool, device=self.device
     )
+    # Transitions the world model must not train across although the episode
+    # continues (e.g. an external push changed the velocity between steps).
+    self.breaks = torch.zeros(num_envs, capacity, dtype=torch.bool, device=self.device)
     self.clip_ids = torch.zeros(
       num_envs, capacity, dtype=torch.int32, device=self.device
     )
@@ -60,10 +63,17 @@ class ReplayBuffer:
     self.terminations[env_ids, idx] = done if terminated is None else terminated
     self.clip_ids[env_ids, idx] = clip_id.to(torch.int32)
     self.time_steps[env_ids, idx] = time_step
+    self.breaks[env_ids, idx] = False
     self.ptr = (self.ptr + 1) % self.capacity
     self.count = torch.minimum(
       self.count + 1, torch.full_like(self.count, self.capacity)
     )
+
+  def mark_breaks(self, mask: torch.Tensor) -> None:
+    """Flag the most recently added transition of each env where ``mask``."""
+    last = (self.ptr - 1) % self.capacity
+    env_ids = torch.arange(self.num_envs, device=self.device)
+    self.breaks[env_ids, last] = mask.to(torch.bool)
 
   def _valid_len(self) -> torch.Tensor:
     return self.count
@@ -101,7 +111,9 @@ class ReplayBuffer:
       pos = (self.ptr[e] - valid_len + offset) % self.capacity
       offsets = torch.arange(length - 1, device=self.device)
       check = (pos[:, None] + offsets[None, :]) % self.capacity
-      bad = self.dones[e[:, None], check].any(dim=-1) | (~ok)
+      bad = (
+        self.dones[e[:, None], check] | self.breaks[e[:, None], check]
+      ).any(dim=-1) | (~ok)
       end = (pos + (length - 1)) % self.capacity
       positions[remaining] = torch.where(bad, positions[remaining], end)
       valid[remaining] = ~bad

@@ -367,7 +367,7 @@ def test_resume_keeps_the_checkpoint_reward(tmp_path, monkeypatch):
   import supermimic.scripts.train_velocity as tv
 
   stored = VelocityRewardCfg.table_a6()
-  monkeypatch.setattr(tv, "load_velocity_cfg", lambda run, device: object())
+  monkeypatch.setattr(tv, "load_velocity_cfg", lambda run, device, **kw: object())
   monkeypatch.setattr(tv, "reward_cfg_from_checkpoint", lambda cfg: stored)
   cli = ["--resume", str(tmp_path), "--reward.posture-weight", "-2"]
   assert tv.resolve_reward(tyro.cli(tv.TrainVelocityArgs, args=cli)) == stored
