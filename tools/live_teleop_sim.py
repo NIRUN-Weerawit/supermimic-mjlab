@@ -13,11 +13,13 @@ terminations are replaced by fall checks (pelvis height, tilt) that reset the
 robot to standing.  Before the first frame arrives the robot is asked to
 stand; on the first frame the operator's heading is aligned to the robot's.
 
-A translucent ghost shows the live reference at the robot's position:
-``--ghost target`` (default) is the frame the policy is tracking right now,
-``--ghost operator`` the newest streamed frame (they differ for a delayed
-lookahead window).  The ghost's pelvis sits over the robot's, its lower foot
-on the robot's floor level; heading comes from the aligned stream.
+A translucent ghost shows the live reference: ``--ghost target`` (default)
+is the frame the policy is tracking right now, ``--ghost operator`` the newest
+streamed frame (they differ for a delayed lookahead window).  It walks the
+operator's scaled world path, anchored to the robot on engage and after a
+fall; press trigger + A on the PICO controller to re-anchor it at the robot's
+current root (needs the streamer that publishes button states).  Heading
+comes from the aligned stream.
 
 The goal window follows the checkpoint: a ``goal_mode="causal"`` policy gets
 frames t-45..t; a lookahead policy gets its window ``--delay-steps`` behind
@@ -74,6 +76,7 @@ from supermimic.realtime.live import (
 )
 from supermimic.realtime.motion import write_motion
 from supermimic.realtime.retarget import SmplToG1Retargeter
+from supermimic.realtime.stream import ComboDetector
 from supermimic.realtime.world import LiveWorldRoot
 
 
@@ -213,6 +216,8 @@ class LivePolicy:
     """Reference root for the tracked slot; None if the stream has no position."""
     self._xy_err = [0.0, 0]
     self._win_xy = [0.0, 0]
+    # Trigger + A on the PICO controller: put the ghost back on the robot.
+    self.recenter = ComboDetector("a_button")
 
   @property
   def now(self) -> float:
@@ -230,6 +235,8 @@ class LivePolicy:
     now = self.now
     frames = self.source.poll(now)
     self.live.ingest(frames, now)
+    if self.recenter.update(getattr(self.source, "controls", [])):
+      self.recenter_ghost()
     if frames and self.world.scale is None and self.world.set_scale(frames):
       print(f"[INFO] operator scale (G1/human leg): {self.world.scale:.3f}", flush=True)
 
@@ -270,6 +277,11 @@ class LivePolicy:
     self.steps += 1
     self._maybe_print()
     return action
+
+  def recenter_ghost(self) -> None:
+    """Re-anchor the reference path at the robot's current root position."""
+    self._anchor_pending = True
+    print("[INFO] trigger+A: ghost re-anchored to the robot", flush=True)
 
   def world_root(self, slot: int, update: bool = False) -> np.ndarray | None:
     """Reference root position for a goal-window slot (None without position)."""

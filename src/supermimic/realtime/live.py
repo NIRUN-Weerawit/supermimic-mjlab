@@ -55,6 +55,11 @@ class ZmqSource:
     del now
     return self._sub.poll()
 
+  @property
+  def controls(self) -> list[dict[str, float]]:
+    """Controller state of each message drained by the last ``poll``."""
+    return self._sub.controls
+
   def close(self) -> None:
     self._sub.close()
 

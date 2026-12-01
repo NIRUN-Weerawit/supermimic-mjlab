@@ -128,6 +128,45 @@ class FrameDeduper:
     return new
 
 
+CONTROL_FIELDS = (
+  "a_button",
+  "b_button",
+  "x_button",
+  "y_button",
+  "left_trigger",
+  "right_trigger",
+  "left_grip",
+  "right_grip",
+)
+"""Controller state the streamer sends with each pose message (buttons need the
+patched streamer; older ones only send triggers and grips)."""
+
+
+def controls_from_fields(fields: dict[str, np.ndarray]) -> dict[str, float]:
+  return {k: float(np.asarray(fields[k]).reshape(-1)[0]) for k in CONTROL_FIELDS if k in fields}
+
+
+class ComboDetector:
+  """Rising edge of "trigger + button" over a sequence of control samples.
+
+  Fires once per press: the combo must be released before it fires again.
+  """
+
+  def __init__(self, button: str = "a_button", threshold: float = 0.5) -> None:
+    self.button = button
+    self.threshold = threshold
+    self._held = False
+
+  def update(self, controls: list[dict[str, float]]) -> bool:
+    fired = False
+    for c in controls:
+      trigger = max(c.get("left_trigger", 0.0), c.get("right_trigger", 0.0))
+      held = c.get(self.button, 0.0) > 0.5 and trigger > self.threshold
+      fired |= held and not self._held
+      self._held = held
+    return fired
+
+
 class ZmqPoseSubscriber:
   """Non-blocking subscriber to the PICO streamer (default port 5556)."""
 
@@ -143,16 +182,21 @@ class ZmqPoseSubscriber:
     self._sock.connect(endpoint)
     self._decoder = PoseMessageDecoder(topic)
     self.dedupe = FrameDeduper()
+    self.controls: list[dict[str, float]] = []
+    """Controller state of each message drained by the last ``poll``."""
 
   def poll(self) -> list[SmplFrame]:
     """Drain pending messages; return frames not seen before, oldest first."""
     new: list[SmplFrame] = []
+    self.controls = []
     while True:
       try:
         msg = self._sock.recv(flags=self._zmq.NOBLOCK)
       except self._zmq.Again:
         break
-      new.extend(self.dedupe.filter(frames_from_fields(self._decoder.decode(msg))))
+      fields = self._decoder.decode(msg)
+      self.controls.append(controls_from_fields(fields))
+      new.extend(self.dedupe.filter(frames_from_fields(fields)))
     return new
 
   def close(self) -> None:

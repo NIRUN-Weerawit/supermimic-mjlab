@@ -384,3 +384,20 @@ def test_live_world_root_follows_path_and_height(retargeter):
   # Dips below the floor clamp to the ground instead of sinking.
   down = world.root(pelvis0 - [0.0, 0.0, 0.10], quat, q, update=False)
   assert down[2] == pytest.approx(root[2], abs=1e-6)
+
+
+def test_combo_detector_fires_once_per_press():
+  from supermimic.realtime.stream import ComboDetector, controls_from_fields
+
+  det = ComboDetector("a_button")
+  idle = {"a_button": 0.0, "right_trigger": 0.0}
+  a_only = {"a_button": 1.0, "right_trigger": 0.0}
+  combo = {"a_button": 1.0, "right_trigger": 0.9}
+  assert not det.update([idle, a_only])  # A alone does nothing
+  assert det.update([combo, combo])  # fires on the rising edge only
+  assert not det.update([combo])  # still held
+  assert not det.update([idle])
+  assert det.update([{"a_button": 1.0, "left_trigger": 0.8}])  # either trigger
+  assert not det.update([])
+  fields = {"a_button": np.array([True]), "right_trigger": np.array([0.7], np.float32)}
+  assert controls_from_fields(fields) == pytest.approx({"a_button": 1.0, "right_trigger": 0.7})
