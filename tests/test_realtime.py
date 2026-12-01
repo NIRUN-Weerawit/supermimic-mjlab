@@ -399,5 +399,49 @@ def test_combo_detector_fires_once_per_press():
   assert not det.update([idle])
   assert det.update([{"a_button": 1.0, "left_trigger": 0.8}])  # either trigger
   assert not det.update([])
+  # Pose messages (triggers only) interleaved with controls (buttons): no flicker.
+  det = ComboDetector("a_button")
+  pose = {"left_trigger": 0.0, "right_trigger": 0.9}
+  ctrl = {"a_button": 1.0, "right_trigger": 0.9}
+  assert det.update([pose, ctrl])
+  assert not det.update([pose, ctrl, pose, ctrl, pose])
+  assert not det.update([{"a_button": 0.0}, pose])  # released
+  assert det.update([ctrl])
   fields = {"a_button": np.array([True]), "right_trigger": np.array([0.7], np.float32)}
   assert controls_from_fields(fields) == pytest.approx({"a_button": 1.0, "right_trigger": 0.7})
+
+
+def test_subscriber_reads_pose_and_controls_topics():
+  zmq = pytest.importorskip("zmq")
+  import time
+
+  from supermimic.realtime.stream import ZmqPoseSubscriber
+
+  pub = zmq.Context.instance().socket(zmq.PUB)
+  port = pub.bind_to_random_port("tcp://127.0.0.1")
+  sub = ZmqPoseSubscriber(f"tcp://127.0.0.1:{port}")
+  try:
+    time.sleep(0.3)  # slow joiner
+    n = 2
+    pose = {
+      "smpl_pose": np.zeros((n, 21, 3), np.float32),
+      "body_quat_w": np.tile(np.array([1, 0, 0, 0], np.float32), (n, 1)),
+      "frame_timestamp_ns": np.array([0, 20_000_000], np.int64),
+      "frame_index": np.array([0, 1], np.int64),
+      "right_trigger": np.array([0.9], np.float32),
+    }
+    controls = {"a_button": np.array([True]), "right_trigger": np.array([0.9], np.float32)}
+    pub.send(_pack(pose))
+    pub.send(_pack(controls, topic="controls"))
+    frames, got = [], []
+    for _ in range(50):
+      frames += sub.poll()
+      got += sub.controls
+      if len(got) >= 2:
+        break
+      time.sleep(0.02)
+    assert len(frames) == 2
+    assert got == [{"right_trigger": pytest.approx(0.9)}, {"a_button": 1.0, "right_trigger": pytest.approx(0.9)}]
+  finally:
+    sub.close()
+    pub.close()

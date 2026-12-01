@@ -138,8 +138,11 @@ CONTROL_FIELDS = (
   "left_grip",
   "right_grip",
 )
-"""Controller state the streamer sends with each pose message (buttons need the
-patched streamer; older ones only send triggers and grips)."""
+"""Controller state: triggers and grips ride on every pose message; the face
+buttons come on the separate ``controls`` topic (patched streamer only -- the
+pose header has no room left for them)."""
+
+CONTROLS_TOPIC = "controls"
 
 
 def controls_from_fields(fields: dict[str, np.ndarray]) -> dict[str, float]:
@@ -150,18 +153,23 @@ class ComboDetector:
   """Rising edge of "trigger + button" over a sequence of control samples.
 
   Fires once per press: the combo must be released before it fires again.
+  Samples may carry only some fields (pose messages have no buttons), so they
+  are merged into a running state, latest value per field.
   """
 
   def __init__(self, button: str = "a_button", threshold: float = 0.5) -> None:
     self.button = button
     self.threshold = threshold
     self._held = False
+    self.state: dict[str, float] = {}
 
   def update(self, controls: list[dict[str, float]]) -> bool:
     fired = False
     for c in controls:
-      trigger = max(c.get("left_trigger", 0.0), c.get("right_trigger", 0.0))
-      held = c.get(self.button, 0.0) > 0.5 and trigger > self.threshold
+      self.state.update(c)
+      st = self.state
+      trigger = max(st.get("left_trigger", 0.0), st.get("right_trigger", 0.0))
+      held = st.get(self.button, 0.0) > 0.5 and trigger > self.threshold
       fired |= held and not self._held
       self._held = held
     return fired
@@ -179,8 +187,10 @@ class ZmqPoseSubscriber:
     self._sock.setsockopt(zmq.RCVHWM, 4)
     self._sock.setsockopt(zmq.LINGER, 0)
     self._sock.setsockopt(zmq.SUBSCRIBE, topic.encode("utf-8"))
+    self._sock.setsockopt(zmq.SUBSCRIBE, CONTROLS_TOPIC.encode("utf-8"))
     self._sock.connect(endpoint)
     self._decoder = PoseMessageDecoder(topic)
+    self._controls_decoder = PoseMessageDecoder(CONTROLS_TOPIC)
     self.dedupe = FrameDeduper()
     self.controls: list[dict[str, float]] = []
     """Controller state of each message drained by the last ``poll``."""
@@ -194,6 +204,9 @@ class ZmqPoseSubscriber:
         msg = self._sock.recv(flags=self._zmq.NOBLOCK)
       except self._zmq.Again:
         break
+      if msg.startswith(self._controls_decoder.topic):
+        self.controls.append(controls_from_fields(self._controls_decoder.decode(msg)))
+        continue
       fields = self._decoder.decode(msg)
       self.controls.append(controls_from_fields(fields))
       new.extend(self.dedupe.filter(frames_from_fields(fields)))
