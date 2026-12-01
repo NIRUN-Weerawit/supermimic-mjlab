@@ -74,6 +74,7 @@ from supermimic.realtime.live import (
 )
 from supermimic.realtime.motion import write_motion
 from supermimic.realtime.retarget import SmplToG1Retargeter
+from supermimic.realtime.world import LiveWorldRoot
 
 
 @dataclass
@@ -108,6 +109,9 @@ class Args:
   """Reference ghost: the tracked window slot, the newest frame, or none."""
   ghost_offset: float = 0.0
   """Shift the ghost this many metres to the robot's left (0 = overlaid)."""
+  ghost_world: bool = True
+  """Place the ghost on the operator's scaled world path and height (anchored
+  to the robot on engage and after a fall); off = ride on the robot's root."""
   trace: str | None = None
   """Optional ``.npz`` with per-step time, robot joints and target joints."""
 
@@ -202,6 +206,13 @@ class LivePolicy:
     self.trace: dict[str, list] = {"t": [], "q": [], "target": []}
     self._last_print = time.monotonic()
     self.stale_max = 0.0
+    # World root of the reference (scaled operator path + floor-relative height).
+    self.world = LiveWorldRoot(live.retargeter, dt=self.env.step_dt)
+    self._anchor_pending = True
+    self.ref_root: np.ndarray | None = None
+    """Reference root for the tracked slot; None if the stream has no position."""
+    self._xy_err = [0.0, 0]
+    self._win_xy = [0.0, 0]
 
   @property
   def now(self) -> float:
@@ -217,7 +228,10 @@ class LivePolicy:
     del obs
     trainer = self.trainer
     now = self.now
-    self.live.ingest(self.source.poll(now), now)
+    frames = self.source.poll(now)
+    self.live.ingest(frames, now)
+    if frames and self.world.scale is None and self.world.set_scale(frames):
+      print(f"[INFO] operator scale (G1/human leg): {self.world.scale:.3f}", flush=True)
 
     reset = self._first or bool(self.env.reset_buf[0])
     if reset and not self._first:
@@ -229,6 +243,7 @@ class LivePolicy:
       trainer.history[:] = obs_t[:, None, :].expand_as(trainer.history)
       if self.live.engaged:
         self.live.realign()
+      self._anchor_pending = True
       self._first = False
     else:
       trainer.history = trainer.push_history(trainer.history, obs_t)
@@ -251,9 +266,40 @@ class LivePolicy:
       self.trace["q"].append(q)
       self.trace["target"].append(target)
       self.stale_max = max(self.stale_max, self.live.staleness)
+      self._update_world_root()
     self.steps += 1
     self._maybe_print()
     return action
+
+  def world_root(self, slot: int, update: bool = False) -> np.ndarray | None:
+    """Reference root position for a goal-window slot (None without position)."""
+    if not self.live.engaged or len(self.live.buffer) == 0 or not self.world.anchored:
+      return None
+    window = self.live.buffer.window()
+    pelvis = window["anchor_pos_w"][slot]
+    if not np.isfinite(pelvis).all():
+      return None
+    return self.world.root(
+      pelvis, window["anchor_quat_w"][slot], window["joint_pos"][slot], update=update
+    )
+
+  def _update_world_root(self) -> None:
+    window = self.live.buffer.window()
+    pelvis = window["anchor_pos_w"][self.current_slot]
+    if not np.isfinite(pelvis).all():
+      self.ref_root = None
+      return
+    robot_xy = self.robot.data.root_link_pos_w[0, :2].cpu().numpy()
+    if self._anchor_pending:
+      self.world.anchor(pelvis, robot_xy)
+      self._anchor_pending = False
+    self.ref_root = self.world_root(self.current_slot, update=True)
+    if self.ref_root is not None:
+      err = float(np.linalg.norm(self.ref_root[:2] - robot_xy))
+      self._xy_err[0] += err
+      self._xy_err[1] += 1
+      self._win_xy[0] += err
+      self._win_xy[1] += 1
 
   def summary(self) -> dict:
     return {
@@ -265,6 +311,10 @@ class LivePolicy:
       "max_staleness_s": self.stale_max,
       "mean_abs_joint_error_rad": self._err_sum / max(self._err_n, 1),
       # Scale for the error above: how far the reference itself moves.
+      "mean_root_xy_error_m": self._xy_err[0] / self._xy_err[1]
+      if self._xy_err[1]
+      else None,
+      "operator_scale": self.world.scale,
       "reference_motion_rad": float(
         np.abs(np.stack(self._targets) - np.mean(self._targets, axis=0)).mean()
       )
@@ -281,13 +331,17 @@ class LivePolicy:
     status = "LIVE" if s["engaged"] else "waiting for stream"
     recent = self._win_err[0] / max(self._win_err[1], 1)
     self._win_err = [0.0, 0]
+    xy = (
+      f" root_xy_err={self._win_xy[0] / self._win_xy[1]:.2f}m" if self._win_xy[1] else ""
+    )
+    self._win_xy = [0.0, 0]
     hint = ""
     if s["engaged"] and self.live.staleness > 2.0:
       hint = "  <- no frames: is the streamer still in POSE mode?"
     print(
       f"[{status}] t={s['sim_seconds']:.1f}s frames={s['frames_in']} "
-      f"stale={self.live.staleness:.2f}s joint_err={recent:.3f} (mean {s['mean_abs_joint_error_rad']:.3f}) "
-      f"falls={s['falls']}{hint}",
+      f"stale={self.live.staleness:.2f}s joint_err={recent:.3f} (mean {s['mean_abs_joint_error_rad']:.3f})"
+      f"{xy} falls={s['falls']}{hint}",
       flush=True,
     )
 
@@ -303,12 +357,19 @@ class LiveGhost:
   FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 
   def __init__(
-    self, env, live: LiveReference, slot: int, lateral_offset: float = 0.0
+    self,
+    env,
+    policy: LivePolicy,
+    slot: int,
+    lateral_offset: float = 0.0,
+    world: bool = True,
   ) -> None:
     self.env = env
-    self.live = live
+    self.policy = policy
+    self.live = policy.live
     self.slot = slot
     self.lateral_offset = lateral_offset
+    self.world = world
     self.robot = env.scene["robot"]
     model = copy.deepcopy(env.sim.mj_model)
     for g in range(model.ngeom):
@@ -333,16 +394,29 @@ class LiveGhost:
     q = window["joint_pos"][self.slot]
     quat = window["anchor_quat_w"][self.slot]
     data = self.robot.data
-    root = data.root_link_pos_w[0].cpu().numpy().copy()
     yaw = quat_yaw(data.root_link_quat_w[0].cpu().numpy())
-    root[:2] += self.lateral_offset * np.array([-np.sin(yaw), np.cos(yaw)])
-    floor = float(data.body_link_pos_w[0, self._feet_robot, 2].min())
+    side = self.lateral_offset * np.array([-np.sin(yaw), np.cos(yaw)])
+    world_root = None
+    if self.world:
+      p = self.policy
+      world_root = (
+        p.ref_root if self.slot == p.current_slot else p.world_root(self.slot)
+      )
 
     qpos = np.zeros(self.model.nq)
-    qpos[self._free[0:3]] = root
     qpos[self._free[3:7]] = quat
     qpos[self._joints] = q
-    # Drop the ghost so its lower foot is level with the robot's.
+    if world_root is not None:
+      # The operator's own (scaled) path and height in the robot's world.
+      root = world_root.copy()
+      root[:2] += side
+      qpos[self._free[0:3]] = root
+      return qpos
+    # No streamed position: ride on the robot, lower foot level with its feet.
+    root = data.root_link_pos_w[0].cpu().numpy().copy()
+    root[:2] += side
+    floor = float(data.body_link_pos_w[0, self._feet_robot, 2].min())
+    qpos[self._free[0:3]] = root
     self._data.qpos[:] = qpos
     mujoco.mj_kinematics(self.model, self._data)
     qpos[self._free[2]] += floor - float(self._data.xpos[self._feet_mj, 2].min())
@@ -400,7 +474,7 @@ def main() -> None:
     if args.ghost != "off":
       slot = policy.current_slot if args.ghost == "target" else -1
       env.manager_visualizers["live_ghost"] = LiveGhost(
-        env, live, slot, args.ghost_offset
+        env, policy, slot, args.ghost_offset, world=args.ghost_world
       )
 
     try:

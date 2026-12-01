@@ -352,3 +352,35 @@ def test_world_motion_grounds_feet_and_keeps_jumps():
     pose, joints, quat, pelvis, np.arange(n) * 0.02, rt=rt, cfg=WorldMotionCfg(pin_feet=False)
   )
   assert np.ptp(free.root_pos[:, 0]) == pytest.approx(free.scale * 0.2, abs=0.01)
+
+
+def test_live_world_root_follows_path_and_height(retargeter):
+  from supermimic.realtime.world import G1Feet, LiveWorldRoot
+
+  sk = _skeleton()
+  pose = np.zeros((21, 3))
+  frame = SmplFrame(0.0, pose, np.array([1.0, 0, 0, 0]), smpl_joints=sk.joint_positions(pose))
+  q = retargeter.solve(frame)
+  quat = np.array([1.0, 0.0, 0.0, 0.0])
+  world = LiveWorldRoot(retargeter)
+  assert world.set_scale([frame])
+  s = world.scale
+  assert 0.7 < s < 1.0
+
+  # Operator stands at an arbitrary room position; the robot is elsewhere.
+  pelvis0 = np.array([1.5, -0.7, 0.9])
+  world.anchor(pelvis0, robot_xy=np.array([0.2, 0.1]))
+  feet = G1Feet(retargeter)
+  for _ in range(50):  # standing: the floor estimate settles
+    root = world.root(pelvis0, quat, q)
+  sole, _ = feet.state(root, quat, q)
+  assert root[:2] == pytest.approx([0.2, 0.1])
+  assert sole.min() == pytest.approx(0.0, abs=1e-6)  # feet on the ground
+
+  # A 1 m step forward and a 10 cm rise: scaled travel and height.
+  up = world.root(pelvis0 + [1.0, 0.0, 0.10], quat, q, update=False)
+  assert up[:2] == pytest.approx([0.2 + s, 0.1])
+  assert up[2] - root[2] == pytest.approx(0.10 * s, abs=1e-6)
+  # Dips below the floor clamp to the ground instead of sinking.
+  down = world.root(pelvis0 - [0.0, 0.0, 0.10], quat, q, update=False)
+  assert down[2] == pytest.approx(root[2], abs=1e-6)

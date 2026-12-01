@@ -22,6 +22,8 @@ sessions), so it is estimated per capture from where each foot rests.
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -71,6 +73,7 @@ class G1Feet:
   def __init__(self, rt: SmplToG1Retargeter) -> None:
     self.rt = rt
     m = rt.model
+    self.data = mujoco.MjData(m)  # own scratch: rt.data belongs to the IK solver
     self.body = {k: m.body(v).id for k, v in _G1_FOOT_BODY.items()}
     self.geoms = {
       k: [g for g in range(m.ngeom) if m.geom(g).name.startswith(f"{k}_foot")]
@@ -79,7 +82,7 @@ class G1Feet:
 
   def state(self, root_pos, root_quat, q) -> tuple[np.ndarray, np.ndarray]:
     """``(sole_z (2,), foot_xy (2, 2))`` for left/right."""
-    m, d = self.rt.model, self.rt.data
+    m, d = self.rt.model, self.data
     d.qpos[:3] = root_pos
     d.qpos[3:7] = root_quat
     d.qpos[self.rt._qadr] = q
@@ -194,6 +197,80 @@ def build_world_motion(
       root[k, :2] += corr
 
   return WorldMotion(q, root, quat_g, height_g, contact, float(scale))
+
+
+class LiveWorldRoot:
+  """Online version of ``build_world_motion``'s root, for live streams.
+
+  * horizontal: the operator's pelvis path scaled by G1/human leg length,
+    anchored to the robot's position at ``anchor`` (engage, re-centre, reset);
+  * vertical: the G1 root height that puts its lowest sole at the scaled
+    height of the operator's feet above the floor.  The floor is the running
+    median of where the feet would rest (``WorldMotionCfg.floor_percentile``
+    50), over the last ``floor_window_s`` of samples; dips below it clamp to
+    the ground.
+
+  Positions are in the stream's (heading-aligned) frame, so pass the pelvis
+  position as ``ReferenceBuffer.window`` returns it.
+  """
+
+  DEFAULT_SCALE = 0.84  # typical G1/adult leg ratio, until a skeleton arrives
+
+  def __init__(
+    self, rt: SmplToG1Retargeter, dt: float = 0.02, floor_window_s: float = 30.0
+  ) -> None:
+    self.feet = G1Feet(rt)
+    self.g1_leg = _g1_leg_length(rt)
+    self.scale: float | None = None
+    self._floor = deque(maxlen=max(1, round(floor_window_s / dt)))
+    self._origin: tuple[np.ndarray, np.ndarray] | None = None
+
+  @property
+  def anchored(self) -> bool:
+    return self._origin is not None
+
+  def set_scale(self, frames: Sequence[SmplFrame]) -> bool:
+    """Estimate the scale from frames carrying ``smpl_joints``; True when set."""
+    frames = [f for f in frames if f.smpl_joints is not None]
+    if not frames:
+      return False
+    sk = SmplSkeleton.from_frames(
+      np.stack([f.smpl_pose for f in frames]), np.stack([f.smpl_joints for f in frames])
+    )
+    human_leg = 0.5 * (sk.chain_length((4, 7)) + sk.chain_length((5, 8)))
+    if not np.isfinite(human_leg) or human_leg < 0.3:
+      return False
+    self.scale = float(self.g1_leg / human_leg)
+    return True
+
+  def anchor(self, pelvis_pos: np.ndarray, robot_xy: np.ndarray) -> None:
+    """Map the operator's current pelvis to the robot's current position."""
+    self._origin = (np.asarray(pelvis_pos[:2], float), np.asarray(robot_xy, float))
+
+  def reset_floor(self) -> None:
+    self._floor.clear()
+
+  def root(
+    self,
+    pelvis_pos: np.ndarray,
+    root_quat: np.ndarray,
+    joint_pos: np.ndarray,
+    update: bool = True,
+  ) -> np.ndarray:
+    """``(3,)`` G1 root position for this reference frame.
+
+    ``update`` adds the frame to the floor estimate (once per control step)."""
+    if self._origin is None:
+      raise RuntimeError("LiveWorldRoot.anchor must be called first.")
+    s = self.scale or self.DEFAULT_SCALE
+    sole, _ = self.feet.state(np.zeros(3), root_quat, joint_pos)
+    rest = -float(sole.min())  # root height that puts the lowest sole on z=0
+    if update or not self._floor:
+      self._floor.append(s * float(pelvis_pos[2]) - rest)
+    floor = float(np.median(self._floor))
+    p0, r0 = self._origin
+    xy = r0 + s * (np.asarray(pelvis_pos[:2], float) - p0)
+    return np.array([xy[0], xy[1], max(s * float(pelvis_pos[2]) - floor, rest)])
 
 
 def _g1_leg_length(rt: SmplToG1Retargeter) -> float:
