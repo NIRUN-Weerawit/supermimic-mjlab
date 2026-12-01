@@ -173,13 +173,13 @@ def main() -> None:
           {k: float(v[env_id].item()) for k, v in ep_terms.items()}
         )
       env.reset(env_ids=done_ids)
-      new_state = trainer.extractor.state()[done_ids]
-      new_context = trainer.extractor.context()[done_ids]
-      new_obs = trainer.observation(new_state)
+      # Zero the action first: the proprio observation reads last_action for
+      # every env, so build it on the full batch and keep the reset rows.
+      trainer.last_action[done_ids] = 0.0
+      new_obs = trainer.observation(trainer.extractor.state())[done_ids]
       trainer.history[done_ids] = new_obs[:, None, :].expand_as(
         trainer.history[done_ids]
       )
-      trainer.last_action[done_ids] = 0.0
       ep_return[done_ids] = 0.0
       ep_steps[done_ids] = 0
       ep_failed[done_ids] = False
